@@ -112,17 +112,69 @@ class DiskutilTests(unittest.TestCase):
         self.assertIsNone(ota._payload_dir(self.current))
 
 
+class _WebReply(io.BytesIO):
+    """带 status 与最终 URL 的响应替身，覆盖 resolve 使用的 opener.open 返回对象接口。"""
+
+    def __init__(self, body: bytes = b"", url: str = ""):
+        super().__init__(body)
+        self.status = 200
+        self.url = url
+
+    def geturl(self):
+        return self.url
+
+
 class ReleaseTests(unittest.TestCase):
+    REPO = "xin1104/oneplus-pad-pro-macos"
+    WEB_LATEST = "https://github.com/xin1104/oneplus-pad-pro-macos/releases/latest"
+    WEB_ATOM = "https://github.com/xin1104/oneplus-pad-pro-macos/releases.atom"
+    TAG_BASE = "https://github.com/xin1104/oneplus-pad-pro-macos/releases/tag/"
+    API_BASE = "https://api.github.com/repos/xin1104/oneplus-pad-pro-macos/releases"
+
     @staticmethod
     def reply(value):
-        response = io.BytesIO(json.dumps(value).encode())
-        response.status = 200
-        return response
+        return _WebReply(json.dumps(value).encode())
+
+    def redirect_reply(self, tag):
+        return _WebReply(b"", self.TAG_BASE + tag)
+
+    def atom_reply(self, tags):
+        entries = "".join(
+            f'<entry><link rel="alternate" type="text/html" href="{self.TAG_BASE}{tag}"/>'
+            f'<title>{tag}</title></entry>'
+            for tag in tags
+        )
+        body = ('<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">'
+                f'<title>Release notes from {self.REPO}</title>{entries}</feed>')
+        return _WebReply(body.encode("utf-8"))
+
+    @staticmethod
+    def urls(opener):
+        return [c.args[0].full_url for c in opener.open.call_args_list]
 
     @patch.object(ota.apple_inputs, "build_url_opener")
-    def test_fallback_is_only_for_latest_404(self, build):
+    def test_web_latest_redirect_resolves_without_api(self, build):
+        opener = build.return_value
+        opener.open.return_value = self.redirect_reply("v0.6.88")
+        self.assertEqual(ota.resolve_latest_release_version(proxy="http://localhost:7890"), "0.6.88")
+        build.assert_called_once_with("http://localhost:7890")
+        self.assertEqual(self.urls(opener), [self.WEB_LATEST])
+
+    @patch.object(ota.apple_inputs, "build_url_opener")
+    def test_web_latest_prerelease_tag_falls_back_to_api(self, build):
         opener = build.return_value
         opener.open.side_effect = [
+            self.redirect_reply("v0.6.88-beta.1"),   # /releases/latest 若指向预发布则不予采用
+            self.reply({"tag_name": "v0.6.87"}),
+        ]
+        self.assertEqual(ota.resolve_latest_release_version(), "0.6.87")
+        self.assertEqual(self.urls(opener), [self.WEB_LATEST, self.API_BASE + "/latest"])
+
+    @patch.object(ota.apple_inputs, "build_url_opener")
+    def test_web_failure_falls_back_to_api_latest_404_list(self, build):
+        opener = build.return_value
+        opener.open.side_effect = [
+            urllib.error.URLError("web blocked"),
             urllib.error.HTTPError("latest", 404, "missing", {}, None),
             self.reply([{"draft": True, "tag_name": "v9.9.9"},
                         {"draft": False, "prerelease": True, "tag_name": "v0.6.62"},
@@ -131,47 +183,56 @@ class ReleaseTests(unittest.TestCase):
                         {"draft": False, "prerelease": False, "tag_name": "0.6.60"}]),
         ]
         self.assertEqual(ota.resolve_latest_release_version(proxy="http://localhost:7890"), "0.6.60")
-        build.assert_called_once_with("http://localhost:7890")
-        base = "https://api.github.com/repos/xin1104/oneplus-pad-pro-macos/releases"
-        self.assertEqual([c.args[0].full_url for c in opener.open.call_args_list],
-                         [base + "/latest", base + "?per_page=10"])
+        build.assert_called_with("http://localhost:7890")
+        self.assertEqual(self.urls(opener),
+                         [self.WEB_LATEST, self.API_BASE + "/latest", self.API_BASE + "?per_page=10"])
         opener.open.reset_mock()
-        opener.open.side_effect = urllib.error.HTTPError("latest", 403, "rate limit", {}, None)
+        opener.open.side_effect = [urllib.error.URLError("web blocked"),
+                                   urllib.error.HTTPError("latest", 403, "rate limit", {}, None)]
         with self.assertRaises(urllib.error.HTTPError):
             ota.resolve_latest_release_version()
-        self.assertEqual(opener.open.call_count, 1)
+        # 403 属不可重试：只尝试一次 API，不触发列表回退
+        self.assertEqual(self.urls(opener), [self.WEB_LATEST, self.API_BASE + "/latest"])
 
-    def test_latest_valid_and_invalid_tags(self):
+    def test_latest_valid_and_invalid_tags_fall_back_to_api(self):
         for tag in ("v0.6.60", "0.6.61", "v1.2.3-rc.1+build.01", "v1.2.3-beta.1", "0.6", "v1.2.03",
                     "1.2.3-01", "1.0.0-rc..1", "v1.2.3\n", "1.2.3+bad/path", None):
             with self.subTest(tag=tag), patch.object(ota.apple_inputs, "build_url_opener") as build:
-                build.return_value.open.return_value = self.reply({"tag_name": tag})
+                opener = build.return_value
+                opener.open.side_effect = [urllib.error.URLError("web unavailable"),
+                                           self.reply({"tag_name": tag})]
                 if tag in ("v0.6.60", "0.6.61"):
                     self.assertEqual(ota.resolve_latest_release_version(), tag.removeprefix("v"))
                 else:
                     with self.assertRaises(ValueError):
                         ota.resolve_latest_release_version()
-                self.assertEqual(build.return_value.open.call_count, 1)
+                self.assertEqual(self.urls(opener), [self.WEB_LATEST, self.API_BASE + "/latest"])
 
     @patch.object(ota.apple_inputs, "build_url_opener")
     def test_prerelease_channel_prefers_highest_semver_and_promotes_stable(self, build):
         opener = build.return_value
-        opener.open.return_value = self.reply([
-            {"draft": True, "prerelease": True, "tag_name": "v9.9.9-beta.1"},
-            {"draft": False, "prerelease": True, "tag_name": "v0.6.63-beta.2"},
-            {"draft": False, "prerelease": True, "tag_name": "v0.6.63-beta.10"},
-            {"draft": False, "prerelease": False, "tag_name": "v0.6.60"},
-        ])
+        # 网页 atom 通道：取最高 SemVer，且不访问 API
+        opener.open.return_value = self.atom_reply(["v0.6.63-beta.2", "v0.6.63-beta.10", "v0.6.60"])
         self.assertEqual(ota.resolve_latest_release_version(allow_prerelease=True), "0.6.63-beta.10")
-        self.assertEqual(
-            opener.open.call_args[0][0].full_url,
-            "https://api.github.com/repos/xin1104/oneplus-pad-pro-macos/releases?per_page=20",
-        )
-        opener.open.return_value = self.reply([
-            {"draft": False, "prerelease": True, "tag_name": "v0.6.63-beta.10"},
-            {"draft": False, "prerelease": False, "tag_name": "v0.6.63"},
-        ])
+        self.assertEqual(self.urls(opener), [self.WEB_ATOM])
+        # 正式版加入后按其 SemVer 优先
+        opener.open.reset_mock()
+        opener.open.return_value = self.atom_reply(["v0.6.63-beta.10", "v0.6.63"])
         self.assertEqual(ota.resolve_latest_release_version(allow_prerelease=True), "0.6.63")
+        self.assertEqual(self.urls(opener), [self.WEB_ATOM])
+        # 网页 atom 失败时回退 API，行为与旧版一致
+        opener.open.reset_mock()
+        opener.open.side_effect = [
+            urllib.error.URLError("web unavailable"),
+            self.reply([
+                {"draft": True, "prerelease": True, "tag_name": "v9.9.9-beta.1"},
+                {"draft": False, "prerelease": True, "tag_name": "v0.6.63-beta.2"},
+                {"draft": False, "prerelease": True, "tag_name": "v0.6.63-beta.10"},
+                {"draft": False, "prerelease": False, "tag_name": "v0.6.60"},
+            ]),
+        ]
+        self.assertEqual(ota.resolve_latest_release_version(allow_prerelease=True), "0.6.63-beta.10")
+        self.assertEqual(self.urls(opener), [self.WEB_ATOM, self.API_BASE + "?per_page=20"])
 
     def test_cli_prerelease_flag_forwarded(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(ota, "perform_online_update") as mocked:

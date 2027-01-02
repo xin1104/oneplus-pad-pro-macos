@@ -1415,6 +1415,9 @@ static inline PadGithubStatus PadGithubRunUpdate(const char *version, const char
 
 #define PAD_GH_API "https://api.github.com/repos/xin1104/oneplus-pad-pro-macos/releases"
 #define PAD_GH_TAG "https://github.com/xin1104/oneplus-pad-pro-macos/releases/tag/"
+#define PAD_GH_WEB_REPO "xin1104/oneplus-pad-pro-macos"
+#define PAD_GH_WEB_LATEST "https://github.com/xin1104/oneplus-pad-pro-macos/releases/latest"
+#define PAD_GH_WEB_ATOM "https://github.com/xin1104/oneplus-pad-pro-macos/releases.atom"
 #define PAD_GH_MAX_JSON (1024 * 1024)
 
 static inline bool padGhString(NSString *value)
@@ -1537,6 +1540,146 @@ static inline NSData *padGhFetch(NSString *url, NSString *proxy, NSInteger *stat
     return data;
 }
 
+/* 从 github.com/<repo>/releases/tag/<tag> 形式的地址中提取合法版本 tag；失败返回 nil。 */
+static inline NSString *padGhTagFromReleaseUrl(NSString *url)
+{
+    if (!padGhString(url)) return nil;
+    NSString *marker = [NSString stringWithFormat:@"/%@/releases/tag/", @PAD_GH_WEB_REPO];
+    NSRange r = [url rangeOfString:marker];
+    if (r.location == NSNotFound) return nil;
+    NSString *tail = [url substringFromIndex:NSMaxRange(r)];
+    NSRange cut = [tail rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"?#"]];
+    if (cut.location != NSNotFound) tail = [tail substringToIndex:cut.location];
+    NSString *tag = [tail stringByRemovingPercentEncoding] ?: tail;
+    PadGhPart core[3];
+    const char *pre = NULL;
+    if (!padGhString(tag) || !padGhVersion(tag.UTF8String, core, &pre)) return nil;
+    return tag;
+}
+
+/* 网页正式通道：请求 github.com/<repo>/releases/latest，跟随 302 后只从最终地址取 tag（不解析页面正文）。
+ * 成功返回 tag 并把 *status 置 200；失败返回 nil，由调用方回退 GitHub API（不消耗 REST API 匿名配额）。 */
+static inline NSString *padGhFetchLatestTagViaWeb(NSString *proxy, NSInteger *status)
+{
+    *status = 0;
+    NSString *urlString = @PAD_GH_WEB_LATEST;
+#ifdef __APPLE__
+    if (!proxy.length) {
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]
+            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:15];
+        [request setValue:@"oneplus-pad-pro-macos" forHTTPHeaderField:@"User-Agent"];
+        dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+        __block NSString *finalUrl = nil;
+        __block NSInteger code = 0;
+        NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:request
+            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                (void)data;
+                if (!error && [response isKindOfClass:[NSHTTPURLResponse class]] &&
+                    [response.URL.scheme isEqualToString:@"https"] &&
+                    [response.URL.host isEqualToString:@"github.com"]) {
+                    finalUrl = response.URL.absoluteString;
+                    code = [(NSHTTPURLResponse *)response statusCode];
+                }
+                dispatch_semaphore_signal(finished);
+            }];
+        [task resume];
+        if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC))) {
+            [task cancel];
+        } else if (code == 200) {
+            NSString *tag = padGhTagFromReleaseUrl(finalUrl);
+            if (tag) { *status = 200; return tag; }
+        }
+    }
+#endif
+    const char *args[] = {PAD_GH_CURL, "-q", "-sS", "--proto", "=https", "--proto-redir", "=https",
+        "--max-time", "20", "--max-filesize", "1048576", "--proxy", proxy.UTF8String ?: "",
+        "-A", "oneplus-pad-pro-macos", "-o", "/dev/null", "-w", "%{http_code}\n%{redirect_url}",
+        urlString.UTF8String, NULL};
+    char output[1024] = {0};
+    if (padGhRunTimed(args, NULL, output, sizeof(output), 30000LL, NULL, NULL)) return nil;
+    char *nl = strchr(output, '\n');
+    if (!nl) return nil;
+    *nl = 0;
+    int code = atoi(output);
+    NSString *location = [NSString stringWithUTF8String:nl + 1];
+    NSString *tag = (code >= 300 && code < 400) ? padGhTagFromReleaseUrl(location) : nil;
+    if (!tag) return nil;
+    *status = 200;
+    return tag;
+}
+
+/* 网页预览通道：读取 releases.atom 并扫描全部 /releases/tag/<tag>，按 SemVer 2.0 取最高版本（含预发布）。 */
+static inline NSString *padGhFetchHighestTagViaAtom(NSString *proxy, NSInteger *status)
+{
+    *status = 0;
+    NSString *urlString = @PAD_GH_WEB_ATOM;
+    NSData *body = nil;
+#ifdef __APPLE__
+    if (!proxy.length) {
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]
+            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:15];
+        [request setValue:@"oneplus-pad-pro-macos" forHTTPHeaderField:@"User-Agent"];
+        [request setValue:@"application/atom+xml" forHTTPHeaderField:@"Accept"];
+        dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+        __block NSData *dataOut = nil;
+        __block NSInteger code = 0;
+        NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:request
+            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                if (!error && [response isKindOfClass:[NSHTTPURLResponse class]] &&
+                    [response.URL.scheme isEqualToString:@"https"] &&
+                    [response.URL.host isEqualToString:@"github.com"]) {
+                    dataOut = data;
+                    code = [(NSHTTPURLResponse *)response statusCode];
+                }
+                dispatch_semaphore_signal(finished);
+            }];
+        [task resume];
+        if (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC))) {
+            [task cancel];
+        } else if (code == 200) {
+            body = dataOut;
+        }
+    }
+#endif
+    if (!body) {
+        const char *args[] = {PAD_GH_CURL, "-q", "-sS", "--proto", "=https", "--proto-redir", "=https",
+            "--max-time", "20", "--max-filesize", "2097152", "--proxy", proxy.UTF8String ?: "",
+            "-A", "oneplus-pad-pro-macos", "-H", "Accept: application/atom+xml", urlString.UTF8String, NULL};
+        NSMutableData *buffer = [NSMutableData dataWithLength:2 * 1024 * 1024 + 1];
+        if (padGhRunTimed(args, NULL, (char *)buffer.mutableBytes, buffer.length, 30000LL, NULL, NULL)) return nil;
+        size_t n = strlen((const char *)buffer.bytes);
+        if (!n) return nil;
+        body = [NSData dataWithBytes:buffer.bytes length:n];
+    }
+    NSString *xml = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+    if (xml.length == 0) return nil;
+    NSString *marker = [NSString stringWithFormat:@"/%@/releases/tag/", @PAD_GH_WEB_REPO];
+    NSCharacterSet *stops = [NSCharacterSet characterSetWithCharactersInString:@"\"'<>?# \t\r\n"];
+    NSString *best = nil;
+    NSUInteger cursor = 0;
+    while (cursor < xml.length) {
+        NSRange search = NSMakeRange(cursor, xml.length - cursor);
+        NSRange r = [xml rangeOfString:marker options:0 range:search];
+        if (r.location == NSNotFound) break;
+        NSUInteger start = NSMaxRange(r);
+        NSRange rest = NSMakeRange(start, xml.length - start);
+        NSRange stop = [xml rangeOfCharacterFromSet:stops options:0 range:rest];
+        NSUInteger end = stop.location == NSNotFound ? xml.length : stop.location;
+        NSString *raw = end > start ? [xml substringWithRange:NSMakeRange(start, end - start)] : @"";
+        NSString *tag = [raw stringByRemovingPercentEncoding] ?: raw;
+        PadGhPart core[3];
+        const char *pre = NULL;
+        if (tag.length && padGhVersion(tag.UTF8String, core, &pre)) {
+            int order = 0;
+            if (!best || (PadGithubCompareVersions(best.UTF8String, tag.UTF8String, &order) && order < 0))
+                best = tag;
+        }
+        cursor = end < xml.length ? end + 1 : xml.length;
+    }
+    if (best.length) *status = 200;
+    return best.length ? best : nil;
+}
+
 /* Use off the main queue. Both versions are normalized without a leading v.
  * An empty error_code means success, even when has_update is false. */
 static inline NSDictionary *PadGithubCheckLatestForChannel(NSString *current, NSString *proxy,
@@ -1549,6 +1692,19 @@ static inline NSDictionary *PadGithubCheckLatestForChannel(NSString *current, NS
     if (proxy && (!padGhString(proxy) || !padGhProxyValid(proxy.UTF8String)))
         return padGhResult(current, nil, @"invalid_proxy");
     NSInteger status = 0;
+    /* 优先使用不消耗 GitHub REST API 匿名配额（60 次/小时/IP，共享代理出口易被 403 限流）的网页源：
+     * 正式通道取 /releases/latest 的 302 目标，预览通道解析 releases.atom 取最高 SemVer；
+     * 网页源失败或解析不到时回退下面的 API 逻辑。 */
+    NSString *webTag = allowPrerelease
+        ? padGhFetchHighestTagViaAtom(proxy, &status)
+        : padGhFetchLatestTagViaWeb(proxy, &status);
+    if (!allowPrerelease && webTag.length) {
+        PadGhPart webCore[3];
+        const char *webPre = NULL;
+        if (!padGhVersion(webTag.UTF8String, webCore, &webPre) || webPre) webTag = nil;
+    }
+    if (webTag.length) return padGhResult(current, webTag, nil);
+    status = 0;
     BOOL list = allowPrerelease;
     NSData *json = nil;
     for (int attempt = 0; attempt < 3; ++attempt) {
