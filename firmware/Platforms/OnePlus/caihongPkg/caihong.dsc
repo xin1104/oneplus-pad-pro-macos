@@ -48,6 +48,7 @@
   DEFINE PAD_CAPTURED_RAM        = 0
   DEFINE PAD_CHARGER_ADSP        = 0
   DEFINE PAD_UFS_BOOT            = 0
+  DEFINE PAD_OPEN_UFS            = 0
   DEFINE PAD_DESKTOP_RELEASE     = 0
   DEFINE PAD_UFS_STOCK_HEAP       = 0
 !if $(PAD_PROBE_RESET) == 1
@@ -173,6 +174,10 @@
   UniXNUPkg/Application/UniXNU/UniXNU.inf
   UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
   UniXNUPkg/Driver/AdvancedLogDxe/AdvancedLogDxe.inf
+!if $(PAD_OPEN_UFS) == 1
+  caihongPkg/Drivers/PadUfsEspDxe/PadUfsEspDxe.inf
+!endif
+
 !if $(PAD_PROBE_RESET) == 1
   caihongPkg/Drivers/PadProbeResetDxe/PadProbeResetDxe.inf {
     <BuildOptions>

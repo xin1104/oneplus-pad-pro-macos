@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION    = 0x00010019
+  BASE_NAME      = PadUfsEspDxe
+  FILE_GUID      = 7b91e4a2-5f3c-4d88-9a21-6c0e8b341205
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = PadUfsEspEntry
+
+[Sources]
+  PadUfsEspDxe.c
+  CompatLuns.c
+  CompatLuns.h
+  EspVolume.c
+  Transport.c
+  Stream.c
+  UfsGpt.c
+  UfsDmaLayout.c
+
+[Packages]
+  ArmPkg/ArmPkg.dec
+  MdePkg/MdePkg.dec
+  caihongPkg/caihong.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  IoLib
+  MemoryAllocationLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Guids]
+  gEfiEventReadyToBootGuid
+
+[Protocols]
+  gEfiBlockIoProtocolGuid
+  gEfiDevicePathProtocolGuid
+  gEfiPartitionInfoProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+
+[Depex]
+  gEfiCpuArchProtocolGuid AND gEfiTimerArchProtocolGuid AND gEfiRuntimeArchProtocolGuid

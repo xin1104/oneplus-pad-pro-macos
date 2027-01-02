@@ -489,6 +489,7 @@ def main():
     parser.add_argument('--output', type=Path, help='Output boot image path')
     parser.add_argument('--usb-log', action='store_true', help='Build the private USB log-and-reset firmware')
     parser.add_argument('--ufs-boot', action='store_true', help='Build the firmware carrier for the internal UFS boot partition')
+    parser.add_argument('--open-ufs', action='store_true', help='Use open-source PadUfsEspDxe (SM8650 UFSHCI + SMMUv2) instead of proprietary UFSDxe.efi')
     parser.add_argument('--desktop-release', action='store_true',
                         help='Build the regular user-facing UFS desktop firmware without diagnostic reset timers or armed kernel watchdog')
     parser.add_argument('--charger-adsp', action=argparse.BooleanOptionalAction, default=None,
@@ -634,6 +635,10 @@ def main():
             build_dir = 'Build/caihongDesktopReleasePkg'
             probe_dir /= 'desktop-release'
             context_firmware['defines']['PAD_DESKTOP_RELEASE'] = '1'
+        if opts.open_ufs:
+            build_dir = 'Build/caihongOpenUfsPkg'
+            probe_dir /= 'open-ufs'
+            context_firmware['defines']['PAD_OPEN_UFS'] = '1'
         context_firmware['defines'].update(PAD_UFS_BOOT='1', PAD_PROBE_OUTPUT=build_dir)
         if opts.ufs_read_check:
             context_firmware['defines']['PAD_PROBE_UFS_READ'] = '1'
@@ -741,6 +746,8 @@ def main():
             if opts.charger_adsp:
                 report['charger_pil_handoff'] = 'FULL_ADSP'
             report['boot_storage'] = 'UFS LUN 0'
+            if opts.open_ufs:
+                report['open_ufs_driver'] = 'PadUfsEspDxe'
             if opts.display_handoff_report:
                 report['display_handoff_report'] = True
             if opts.panel_alpha_pattern:
