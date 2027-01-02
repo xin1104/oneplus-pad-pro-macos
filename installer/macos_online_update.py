@@ -315,6 +315,52 @@ def _compare_semver_versions(a: str, b: str) -> int:
     return 0
 
 
+_WEB_LATEST_URL = "https://github.com/{repo}/releases/latest"
+_WEB_ATOM_URL = "https://github.com/{repo}/releases.atom"
+
+
+def _resolve_release_via_web(
+    *,
+    repo: str = DEFAULT_GITHUB_REPO,
+    proxy: str | None = None,
+    timeout: int = 15,
+    allow_prerelease: bool = False,
+) -> str | None:
+    """从 GitHub 网页源解析最新版本号，不消耗 REST API 匿名配额（60 次/小时/IP，共享代理出口易被限流）。
+
+    正式通道：请求 `/releases/latest`，只跟随 HTTPS 重定向并从最终地址 `/releases/tag/<tag>` 取版本，不解析页面；
+    预览通道：读取 `releases.atom`（含全部已发布预发布条目），按 SemVer 2.0 选最高版本。
+    无法识别时返回 None，由调用方回退到 GitHub API。
+    """
+    opener = apple_inputs.build_url_opener(proxy)
+    headers = {"User-Agent": "oneplus-pad-pro-macos"}
+    if not allow_prerelease:
+        url = _WEB_LATEST_URL.format(repo=repo)
+        req = urllib.request.Request(url, headers={**headers, "Accept": "text/html"})
+        with opener.open(req, timeout=timeout) as resp:
+            final_url = resp.geturl() or url
+        marker = f"/{repo}/releases/tag/"
+        if marker not in final_url:
+            return None
+        tag = urllib.parse.unquote(final_url.split(marker, 1)[1].split("#", 1)[0].split("?", 1)[0])
+        version = _release_version(tag)
+        return None if "-" in version.split("+", 1)[0] else version
+    url = _WEB_ATOM_URL.format(repo=repo)
+    req = urllib.request.Request(url, headers={**headers, "Accept": "application/atom+xml"})
+    with opener.open(req, timeout=timeout) as resp:
+        body = resp.read(1 << 20).decode("utf-8", "replace")
+    pattern = re.compile(re.escape(f"/{repo}/releases/tag/") + r"([^\"'<>?#\s]+)")
+    best: str | None = None
+    for raw in pattern.findall(body):
+        try:
+            version = _release_version(urllib.parse.unquote(raw))
+        except ValueError:
+            continue
+        if best is None or _compare_semver_versions(best, version) < 0:
+            best = version
+    return best
+
+
 def resolve_latest_release_version(
     *,
     repo: str = DEFAULT_GITHUB_REPO,
@@ -325,6 +371,13 @@ def resolve_latest_release_version(
     retry_base_delay: float = 1.0,
 ) -> str:
     """查询 GitHub Releases 最新版本号。默认严格忽略草稿与任何 prerelease/beta 预览版；开启 allow_prerelease 时纳入预览版并按 SemVer 2.0 选最高版本。"""
+    # 优先使用不消耗 GitHub REST API 匿名配额的网页源，避免共享代理出口被 403 限流时无法检测更新；
+    # 网页源失败或结果不可解析时回退下面的 API 逻辑（保留原有重试与合法性校验语义）。
+    with suppress(Exception):
+        web_version = _resolve_release_via_web(
+            repo=repo, proxy=proxy, timeout=timeout, allow_prerelease=allow_prerelease)
+        if web_version is not None:
+            return web_version
     opener = apple_inputs.build_url_opener(proxy)
     headers = {
         "Accept": "application/vnd.github+json",
