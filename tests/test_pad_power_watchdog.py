@@ -92,6 +92,14 @@ static bool opd2404_sleep_usbin_online_raw(int *out) {
     *out = (samples > 1 && bounce) ? !charger : charger;
     return true;
 }
+static bool opd2404_sleep_usbin_status_raw(uint32_t *outMask) {
+    int online = 0;
+    if (!opd2404_sleep_usbin_online_raw(&online)) return false;
+    *outMask = opd2404_usb_wake_pack_raw(
+        true, online ? OPD2404_SCHG_USBIN_PLUGIN_BIT : 0u,
+        true, online ? OPD2404_TYPEC_VBUS_DETECTED_BIT : 0u);
+    return true;
+}
 static bool opd2404_gop_asleep() { return true; }
 static bool opd2404_gpu_sleep_ready() { return true; }
 static bool opd2404_ufs_sleep_park() { ++parks; return mayPark; }
@@ -128,7 +136,7 @@ int main() {
     assert(!sleepShouldWake(513) && samples == 3 && !gChargerOnlineAtSleep);
     samples = 0; bounce = false;
     assert(sleepShouldWake(513) && gWakeSource == kWakeCharger);
-    assert(samples == 3);
+    assert(samples == 4); // initial + 1 SPMI read fail + 2 consecutive confirms
     charger = false; samples = 0; failures = 3;
     assert(!sleepShouldWake(513) && samples == 4 && gChargerOnlineAtSleep);
     samples = 0; failures = 0;
@@ -275,7 +283,10 @@ int main() {
             source = Path(folder) / "test.cpp"
             source.write_text(code, encoding="utf-8", newline="\n")
             binary = Path(folder) / ("test.exe" if os.name == "nt" else "test")
-            subprocess.run([CXX, "-std=c++17", "-Wall", "-Wno-address", "-o", binary, source], check=True)
+            subprocess.run(
+                [CXX, "-std=c++17", "-Wall", "-Wno-address", "-I", str(ROOT / "package"), "-o", binary, source],
+                check=True,
+            )
             subprocess.run([binary], check=True, timeout=10)
 
     def test_sleep_defaults(self):
@@ -309,7 +320,10 @@ int main() {
         functions = section("void sleepPrepare()", "const armcpu_sleep_board gBoard")
         start = SLEEP.index('extern "C" bool opd2404_deep_sleep_ready(void)')
         functions += SLEEP[start:SLEEP.index("\n}", start) + 2]
-        self.compile_and_run("#include <cassert>\n#include <cstdint>\n" + board + SLEEP_MOCK + functions + SLEEP_MAIN)
+        self.compile_and_run(
+            '#include <cassert>\n#include <cstdint>\n#include "PadUsbWakePolicy.h"\n'
+            + board + SLEEP_MOCK + functions + SLEEP_MAIN
+        )
 
     def test_failed_setup_is_repeated_and_refreshed(self):
         setup = function("padPmicWdtInit")
