@@ -584,6 +584,567 @@ static inline bool opd2404_auto_sleep_needs_fast_poll(const PadAutoSleepGuard *g
 }
 
 /* ============================================================================
+ * 息屏阻睡电源断言归因、隐私脱敏与限频日志状态机（Issue #92 可观测性加固）
+ * - 严格只读归因，绝不强杀用户合法电源断言（遵循 macOS 原生行为参照）。
+ * - 息屏轮询周期最短 2 秒（快速定时器）/ 15 秒（主定时器）；相同阻睡断言每 5 分钟
+ *   （300000 ms）最多重报一次，断言集合变化或全部释放时立即上报，防止整夜日志刷屏。
+ * ============================================================================ */
+
+#define OPD2404_SLEEP_BLOCKER_LOG_INTERVAL_MS 300000ULL
+#define OPD2404_SLEEP_BLOCKER_SUMMARY_CAP     256u
+#define OPD2404_SLEEP_BLOCKER_PROC_CAP        40u
+#define OPD2404_SLEEP_BLOCKER_TYPE_CAP        40u
+#define OPD2404_SLEEP_BLOCKER_NAME_CAP        64u
+#define OPD2404_SLEEP_BLOCKER_COLLECT_CAP     16u
+#define OPD2404_SLEEP_BLOCKER_MAX_SHOW        4u
+
+/* macOS IOPM 阻止系统/显示休眠的断言类型单一事实源（供聚合与按进程归因共用）。 */
+static inline bool opd2404_is_sleep_blocking_assertion_type(const char *assert_type) {
+    if (!assert_type || !assert_type[0]) return false;
+    return strcmp(assert_type, "PreventUserIdleSystemSleep") == 0 ||
+           strcmp(assert_type, "PreventSystemSleep") == 0 ||
+           strcmp(assert_type, "NoIdleSleepAssertion") == 0 ||
+           strcmp(assert_type, "ExternalMedia") == 0 ||
+           strcmp(assert_type, "PreventUserIdleDisplaySleep") == 0 ||
+           strcmp(assert_type, "NoDisplaySleepAssertion") == 0;
+}
+
+static inline bool opd2404_ascii_is_digit(char c) {
+    return c >= '0' && c <= '9';
+}
+
+static inline bool opd2404_ascii_is_hex(char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static inline bool opd2404_ascii_is_alpha(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static inline bool opd2404_ascii_is_alnum(char c) {
+    return opd2404_ascii_is_alpha(c) || opd2404_ascii_is_digit(c);
+}
+
+static inline char opd2404_ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : c;
+}
+
+static inline bool opd2404_ascii_istarts_with(const char *s, const char *prefix, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] == '\0' || opd2404_ascii_lower(s[i]) != prefix[i]) return false;
+    }
+    return true;
+}
+
+static inline bool opd2404_match_uuid(const char *src, const char *p, size_t *out_len) {
+    if (p > src && opd2404_ascii_is_alnum(p[-1])) return false;
+    static const uint8_t kGroups[5] = {8u, 4u, 4u, 4u, 12u};
+    size_t idx = 0;
+    for (size_t g = 0; g < 5u; ++g) {
+        if (g > 0u) {
+            if (p[idx] != '-') return false;
+            ++idx;
+        }
+        for (uint8_t k = 0; k < kGroups[g]; ++k) {
+            if (!opd2404_ascii_is_hex(p[idx])) return false;
+            ++idx;
+        }
+    }
+    if (opd2404_ascii_is_alnum(p[idx])) return false;
+    *out_len = idx;
+    return true;
+}
+
+static inline bool opd2404_match_mac(const char *src, const char *p, size_t *out_len) {
+    if (p > src && opd2404_ascii_is_alnum(p[-1])) return false;
+    if (!opd2404_ascii_is_hex(p[0]) || !opd2404_ascii_is_hex(p[1])) return false;
+    char sep = p[2];
+    if (sep != ':' && sep != '-') return false;
+    size_t idx = 0;
+    for (size_t oct = 0; oct < 6u; ++oct) {
+        if (oct > 0u) {
+            if (p[idx] != sep) return false;
+            ++idx;
+        }
+        if (!opd2404_ascii_is_hex(p[idx]) || !opd2404_ascii_is_hex(p[idx + 1u])) return false;
+        idx += 2u;
+    }
+    if (opd2404_ascii_is_alnum(p[idx]) || (p[idx] == sep && opd2404_ascii_is_hex(p[idx + 1u]))) {
+        return false;
+    }
+    *out_len = idx;
+    return true;
+}
+
+static inline bool opd2404_match_ipv4(const char *src, const char *p, size_t *out_len) {
+    if (p > src && (opd2404_ascii_is_alnum(p[-1]) || p[-1] == '.')) return false;
+    size_t idx = 0;
+    for (size_t oct = 0; oct < 4u; ++oct) {
+        if (oct > 0u) {
+            if (p[idx] != '.') return false;
+            ++idx;
+        }
+        if (!opd2404_ascii_is_digit(p[idx])) return false;
+        int val = 0;
+        size_t digits = 0;
+        while (opd2404_ascii_is_digit(p[idx]) && digits < 3u) {
+            val = val * 10 + (p[idx] - '0');
+            ++idx;
+            ++digits;
+        }
+        if (opd2404_ascii_is_digit(p[idx]) || val > 255) return false;
+    }
+    if (opd2404_ascii_is_alnum(p[idx]) || p[idx] == '.') return false;
+    *out_len = idx;
+    return true;
+}
+
+static inline bool opd2404_match_ipv6(const char *src, const char *p, size_t *out_len) {
+    if (p > src && opd2404_ascii_is_alnum(p[-1])) return false;
+    if (p >= src + 2 && p[-1] == ':' && (opd2404_ascii_is_hex(p[-2]) || p[-2] == ':')) return false;
+    if (!opd2404_ascii_is_hex(p[0]) && !(p[0] == ':' && p[1] == ':')) return false;
+    size_t idx = 0;
+    size_t colons = 0;
+    size_t double_colons = 0;
+    size_t hex_digits = 0;
+    size_t cur_group = 0;
+    bool prev_colon = false;
+    while (opd2404_ascii_is_hex(p[idx]) || p[idx] == ':') {
+        if (p[idx] == ':') {
+            ++colons;
+            if (prev_colon) {
+                ++double_colons;
+                if (idx >= 2u && p[idx - 2u] == ':') return false;
+            }
+            cur_group = 0;
+            prev_colon = true;
+        } else {
+            ++hex_digits;
+            ++cur_group;
+            if (cur_group > 4u) return false;
+            prev_colon = false;
+        }
+        ++idx;
+    }
+    if (double_colons > 1u || hex_digits == 0u) return false;
+    bool valid = (double_colons == 1u) || (colons >= 3u && p[0] != ':' && !prev_colon);
+    if (!valid) return false;
+    if (p[idx] == '%' && opd2404_ascii_is_alnum(p[idx + 1u])) {
+        ++idx;
+        while (opd2404_ascii_is_alnum(p[idx]) || p[idx] == '_' || p[idx] == '-' || p[idx] == '.') {
+            ++idx;
+        }
+    }
+    if (opd2404_ascii_is_alnum(p[idx]) || p[idx] == ':') return false;
+    *out_len = idx;
+    return true;
+}
+
+static inline bool opd2404_match_user_path(const char *src, const char *p, size_t *out_len) {
+    if (p > src && opd2404_ascii_is_alnum(p[-1])) return false;
+    if (!opd2404_ascii_istarts_with(p, "/users/", 7u)) return false;
+    size_t idx = 7u;
+    while (p[idx] != '\0') {
+        unsigned char uc = (unsigned char)p[idx];
+        if (uc <= 0x20u || uc == 0x7Fu || p[idx] == '"' || p[idx] == '\'' ||
+            p[idx] == ';' || p[idx] == ',' || p[idx] == ')' || p[idx] == ']' ||
+            p[idx] == '}' || p[idx] == '<' || p[idx] == '>') {
+            break;
+        }
+        ++idx;
+    }
+    if (idx <= 7u) return false;
+    *out_len = idx;
+    return true;
+}
+
+static inline bool opd2404_match_serial_kv(const char *src, const char *p, size_t *out_len) {
+    if (p > src && (opd2404_ascii_is_alnum(p[-1]) || p[-1] == '_' || p[-1] == '/')) return false;
+    size_t klen = 0;
+    if (opd2404_ascii_istarts_with(p, "serialnumber", 12u)) klen = 12u;
+    else if (opd2404_ascii_istarts_with(p, "serial", 6u)) klen = 6u;
+    else if (opd2404_ascii_istarts_with(p, "s/n", 3u)) klen = 3u;
+    else if (opd2404_ascii_istarts_with(p, "sn", 2u)) klen = 2u;
+    else return false;
+    if (p[klen] != '=' && p[klen] != ':') return false;
+    size_t idx = klen + 1u;
+    if (p[klen] == ':') {
+        while (p[idx] == ' ') ++idx;
+    }
+    size_t vstart = idx;
+    while (opd2404_ascii_is_alnum(p[idx]) || p[idx] == '_' || p[idx] == '-' || p[idx] == '.') {
+        ++idx;
+    }
+    if (idx == vstart) return false;
+    *out_len = idx;
+    return true;
+}
+
+static inline bool opd2404_match_email(const char *src, const char *p, size_t *out_len) {
+    if (p > src && (opd2404_ascii_is_alnum(p[-1]) || p[-1] == '.' || p[-1] == '_' ||
+                    p[-1] == '-' || p[-1] == '+' || p[-1] == '%')) {
+        return false;
+    }
+    size_t idx = 0;
+    while (opd2404_ascii_is_alnum(p[idx]) || p[idx] == '.' || p[idx] == '_' ||
+           p[idx] == '-' || p[idx] == '+' || p[idx] == '%') {
+        ++idx;
+    }
+    if (idx == 0u || p[idx] != '@') return false;
+    ++idx;
+    size_t dom_start = idx;
+    size_t last_dot = 0u;
+    size_t label_len = 0u;
+    while (opd2404_ascii_is_alnum(p[idx]) || p[idx] == '-' || p[idx] == '.') {
+        if (p[idx] == '.') {
+            if (label_len == 0u) return false;
+            last_dot = idx;
+            label_len = 0u;
+        } else {
+            ++label_len;
+        }
+        ++idx;
+    }
+    if (last_dot <= dom_start || label_len < 2u) return false;
+    for (size_t k = last_dot + 1u; k < idx; ++k) {
+        if (!opd2404_ascii_is_alpha(p[k])) return false;
+    }
+    if (opd2404_ascii_is_alnum(p[idx]) || p[idx] == '@' || p[idx] == '.') return false;
+    *out_len = idx;
+    return true;
+}
+
+static inline bool opd2404_append_bounded(char *dst, size_t cap, size_t *len, const char *tok) {
+    size_t tlen = strlen(tok);
+    if (*len + tlen >= cap) return false;
+    memcpy(dst + *len, tok, tlen);
+    *len += tlen;
+    return true;
+}
+
+/* 对进程名/断言名执行严格脱敏与单行化：清除控制符、隔离分隔符并遮蔽路径/IP/MAC/UUID/邮箱/序列号。 */
+static inline size_t opd2404_sleep_blocker_sanitize_text(const char *src, char *dst, size_t cap) {
+    if (!dst || cap == 0u) return 0u;
+    dst[0] = '\0';
+    if (!src || cap == 1u) return 0u;
+
+    size_t len = 0u;
+    bool truncated = false;
+    bool pending_space = false;
+    const char *p = src;
+    while (*p != '\0') {
+        size_t mlen = 0u;
+        const char *repl = NULL;
+        if (opd2404_match_uuid(src, p, &mlen)) {
+            repl = "<uuid>";
+        } else if (opd2404_match_mac(src, p, &mlen)) {
+            repl = "<mac>";
+        } else if (opd2404_match_ipv6(src, p, &mlen)) {
+            repl = "<ip>";
+        } else if (opd2404_match_ipv4(src, p, &mlen)) {
+            repl = "<ip>";
+        } else if (opd2404_match_user_path(src, p, &mlen)) {
+            repl = "/Users/<redacted>";
+        } else if (opd2404_match_serial_kv(src, p, &mlen)) {
+            repl = "serial=<redacted>";
+        } else if (opd2404_match_email(src, p, &mlen)) {
+            repl = "<email>";
+        }
+
+        if (repl) {
+            if (pending_space && len > 0u) {
+                if (len + 1u >= cap) {
+                    truncated = true;
+                    break;
+                }
+                dst[len++] = ' ';
+                pending_space = false;
+            }
+            if (!opd2404_append_bounded(dst, cap, &len, repl)) {
+                truncated = true;
+                break;
+            }
+            p += mlen;
+            continue;
+        }
+
+        unsigned char uc = (unsigned char)*p;
+        ++p;
+        if (uc <= 0x20u || uc == 0x7Fu) {
+            if (len > 0u) pending_space = true;
+            continue;
+        }
+        char ch = (char)uc;
+        if (ch == '"') ch = '\'';
+        else if (ch == ';') ch = ',';
+
+        if (pending_space && len > 0u) {
+            if (len + 1u >= cap) {
+                truncated = true;
+                break;
+            }
+            dst[len++] = ' ';
+            pending_space = false;
+        }
+        if (len + 1u >= cap) {
+            truncated = true;
+            break;
+        }
+        dst[len++] = ch;
+    }
+
+    while (len > 0u && dst[len - 1u] == ' ') --len;
+    if (truncated && cap >= 5u) {
+        size_t keep = cap - 4u;
+        if (len > keep) len = keep;
+        while (len > 0u && dst[len - 1u] == ' ') --len;
+        dst[len++] = '.';
+        dst[len++] = '.';
+        dst[len++] = '.';
+    }
+    dst[len] = '\0';
+    return len;
+}
+
+typedef struct {
+    int32_t pid;
+    char proc[OPD2404_SLEEP_BLOCKER_PROC_CAP];
+    char assert_type[OPD2404_SLEEP_BLOCKER_TYPE_CAP];
+    char assert_name[OPD2404_SLEEP_BLOCKER_NAME_CAP];
+} PadSleepBlockerItem;
+
+typedef struct {
+    PadSleepBlockerItem items[OPD2404_SLEEP_BLOCKER_COLLECT_CAP];
+    uint32_t count;
+    uint32_t overflow;
+} PadSleepBlockerList;
+
+static inline void opd2404_sleep_blocker_list_init(PadSleepBlockerList *list) {
+    if (!list) return;
+    memset(list, 0, sizeof(*list));
+}
+
+static inline int opd2404_sleep_blocker_item_cmp(const PadSleepBlockerItem *a,
+                                                 const PadSleepBlockerItem *b) {
+    int c = strcmp(a->proc, b->proc);
+    if (c != 0) return c;
+    if (a->pid < b->pid) return -1;
+    if (a->pid > b->pid) return 1;
+    c = strcmp(a->assert_type, b->assert_type);
+    if (c != 0) return c;
+    return strcmp(a->assert_name, b->assert_name);
+}
+
+/* 收集并按确定性顺序去重存储活跃阻睡断言，消除 CFDictionary 遍历乱序导致的伪变更。 */
+static inline bool opd2404_sleep_blocker_list_add(PadSleepBlockerList *list,
+                                                  int32_t pid,
+                                                  const char *proc,
+                                                  const char *assert_type,
+                                                  const char *assert_name) {
+    if (!list || !opd2404_is_sleep_blocking_assertion_type(assert_type)) return false;
+
+    PadSleepBlockerItem item;
+    memset(&item, 0, sizeof(item));
+    item.pid = pid;
+    if (opd2404_sleep_blocker_sanitize_text(proc, item.proc, sizeof(item.proc)) == 0u) {
+        (void)snprintf(item.proc, sizeof(item.proc), "%s", "unknown");
+    }
+    (void)snprintf(item.assert_type, sizeof(item.assert_type), "%s", assert_type);
+    if (opd2404_sleep_blocker_sanitize_text(assert_name, item.assert_name, sizeof(item.assert_name)) == 0u) {
+        (void)snprintf(item.assert_name, sizeof(item.assert_name), "%s", "unnamed");
+    }
+
+    uint32_t insert_at = list->count;
+    for (uint32_t i = 0u; i < list->count; ++i) {
+        int cmp = opd2404_sleep_blocker_item_cmp(&item, &list->items[i]);
+        if (cmp == 0) return true; /* 完全重复条目去重 */
+        if (cmp < 0 && insert_at == list->count) {
+            insert_at = i;
+        }
+    }
+    if (list->count >= OPD2404_SLEEP_BLOCKER_COLLECT_CAP) {
+        if (list->overflow < UINT32_MAX) list->overflow++;
+        if (insert_at < OPD2404_SLEEP_BLOCKER_COLLECT_CAP) {
+            for (uint32_t j = OPD2404_SLEEP_BLOCKER_COLLECT_CAP - 1u; j > insert_at; --j) {
+                list->items[j] = list->items[j - 1u];
+            }
+            list->items[insert_at] = item;
+            return true;
+        }
+        return false;
+    }
+    for (uint32_t j = list->count; j > insert_at; --j) {
+        list->items[j] = list->items[j - 1u];
+    }
+    list->items[insert_at] = item;
+    list->count++;
+    return true;
+}
+
+static inline size_t opd2404_sleep_blocker_list_format(const PadSleepBlockerList *list,
+                                                       char *out, size_t cap) {
+    if (!out || cap == 0u) return 0u;
+    out[0] = '\0';
+    if (!list || list->count == 0u || cap == 1u) return 0u;
+
+    size_t used = 0u;
+    uint32_t shown = 0u;
+    uint32_t limit = (list->count < OPD2404_SLEEP_BLOCKER_MAX_SHOW)
+                         ? list->count : OPD2404_SLEEP_BLOCKER_MAX_SHOW;
+    for (uint32_t i = 0u; i < limit; ++i) {
+        const PadSleepBlockerItem *it = &list->items[i];
+        char entry[192];
+        int n = (it->pid > 0)
+                    ? snprintf(entry, sizeof(entry), "%s[%d]:%s(\"%s\")",
+                               it->proc, (int)it->pid, it->assert_type, it->assert_name)
+                    : snprintf(entry, sizeof(entry), "%s:%s(\"%s\")",
+                               it->proc, it->assert_type, it->assert_name);
+        if (n <= 0) continue;
+        size_t elen = ((size_t)n < sizeof(entry)) ? (size_t)n : (sizeof(entry) - 1u);
+        size_t sep_len = (shown > 0u) ? 2u : 0u;
+        if (used + sep_len + elen >= cap) {
+            if (shown == 0u) {
+                size_t avail = cap - 1u;
+                if (avail >= 4u) {
+                    size_t copy_len = (avail - 3u < elen) ? (avail - 3u) : elen;
+                    memcpy(out, entry, copy_len);
+                    out[copy_len] = '.';
+                    out[copy_len + 1u] = '.';
+                    out[copy_len + 2u] = '.';
+                    out[copy_len + 3u] = '\0';
+                    used = copy_len + 3u;
+                } else {
+                    size_t copy_len = (avail < elen) ? avail : elen;
+                    memcpy(out, entry, copy_len);
+                    out[copy_len] = '\0';
+                    used = copy_len;
+                }
+                shown = 1u;
+            }
+            break;
+        }
+        if (sep_len > 0u) {
+            out[used++] = ';';
+            out[used++] = ' ';
+        }
+        memcpy(out + used, entry, elen);
+        used += elen;
+        out[used] = '\0';
+        shown++;
+    }
+
+    uint32_t omitted = (list->count > shown ? list->count - shown : 0u) + list->overflow;
+    if (omitted > 0u) {
+        char suffix[32];
+        int sn = snprintf(suffix, sizeof(suffix), " (+%u more)", (unsigned)omitted);
+        if (sn > 0 && used + (size_t)sn < cap) {
+            memcpy(out + used, suffix, (size_t)sn);
+            used += (size_t)sn;
+            out[used] = '\0';
+        }
+    }
+    return used;
+}
+
+enum PadSleepBlockerLogAction {
+    PAD_SLEEP_BLOCKER_LOG_NONE    = 0,
+    PAD_SLEEP_BLOCKER_LOG_ACTIVE  = 1,
+    PAD_SLEEP_BLOCKER_LOG_CLEARED = 2,
+};
+
+typedef struct {
+    bool active;
+    uint64_t blocked_since_ms;
+    uint64_t last_log_ms;
+    uint64_t last_blocked_ms;
+    uint32_t suppressed_polls;
+    uint32_t last_suppressed_polls;
+    char last_summary[OPD2404_SLEEP_BLOCKER_SUMMARY_CAP];
+} PadSleepBlockerLogState;
+
+static inline void opd2404_sleep_blocker_log_init(PadSleepBlockerLogState *st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+}
+
+static inline void opd2404_sleep_blocker_log_reset(PadSleepBlockerLogState *st) {
+    opd2404_sleep_blocker_log_init(st);
+}
+
+static inline void opd2404_sleep_blocker_copy_summary(const char *summary, char *dst, size_t cap) {
+    if (!dst || cap == 0u) return;
+    const char *src = (summary && summary[0]) ? summary : "unknown";
+    size_t len = 0u;
+    for (const char *p = src; *p != '\0' && len + 1u < cap; ++p) {
+        unsigned char uc = (unsigned char)*p;
+        dst[len++] = (uc < 0x20u || uc == 0x7Fu) ? ' ' : (char)uc;
+    }
+    while (len > 0u && dst[len - 1u] == ' ') --len;
+    if (len == 0u && cap > 1u) {
+        (void)snprintf(dst, cap, "%s", "unknown");
+        return;
+    }
+    dst[len] = '\0';
+}
+
+static inline enum PadSleepBlockerLogAction opd2404_sleep_blocker_log_step(
+    PadSleepBlockerLogState *st,
+    bool display_asleep,
+    bool blocked,
+    const char *summary,
+    uint64_t now_ms) {
+    if (!st) return PAD_SLEEP_BLOCKER_LOG_NONE;
+
+    if (!display_asleep) {
+        opd2404_sleep_blocker_log_reset(st);
+        return PAD_SLEEP_BLOCKER_LOG_NONE;
+    }
+
+    if (!blocked) {
+        if (st->active) {
+            uint64_t held_ms = (now_ms >= st->blocked_since_ms) ? (now_ms - st->blocked_since_ms) : 0ULL;
+            uint32_t suppressed = st->suppressed_polls;
+            opd2404_sleep_blocker_log_reset(st);
+            st->last_blocked_ms = held_ms;
+            st->last_suppressed_polls = suppressed;
+            return PAD_SLEEP_BLOCKER_LOG_CLEARED;
+        }
+        return PAD_SLEEP_BLOCKER_LOG_NONE;
+    }
+
+    char norm[OPD2404_SLEEP_BLOCKER_SUMMARY_CAP];
+    opd2404_sleep_blocker_copy_summary(summary, norm, sizeof(norm));
+
+    if (!st->active) {
+        st->active = true;
+        st->blocked_since_ms = now_ms;
+        st->last_log_ms = now_ms;
+        st->last_blocked_ms = 0ULL;
+        st->suppressed_polls = 0u;
+        st->last_suppressed_polls = 0u;
+        memcpy(st->last_summary, norm, sizeof(st->last_summary));
+        return PAD_SLEEP_BLOCKER_LOG_ACTIVE;
+    }
+
+    bool changed = (strcmp(st->last_summary, norm) != 0);
+    bool due = (now_ms >= st->last_log_ms) &&
+               (now_ms - st->last_log_ms >= OPD2404_SLEEP_BLOCKER_LOG_INTERVAL_MS);
+    if (changed || due) {
+        st->last_log_ms = now_ms;
+        st->last_blocked_ms = (now_ms >= st->blocked_since_ms) ? (now_ms - st->blocked_since_ms) : 0ULL;
+        st->last_suppressed_polls = st->suppressed_polls;
+        st->suppressed_polls = 0u;
+        memcpy(st->last_summary, norm, sizeof(st->last_summary));
+        return PAD_SLEEP_BLOCKER_LOG_ACTIVE;
+    }
+
+    if (st->suppressed_polls < UINT32_MAX) {
+        st->suppressed_polls++;
+    }
+    return PAD_SLEEP_BLOCKER_LOG_NONE;
+}
+
+/* ============================================================================
  * 三档性能与温控模式编排（对标 OPPO Pad Mini opd-tuned）
  * 支持节能（0）/ 均衡（1）/ 性能（2）三档策略，与系统低电量模式联动：
  *   - 系统开启低电量模式时优先进入节能上限；

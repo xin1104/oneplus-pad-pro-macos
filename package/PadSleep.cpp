@@ -20,6 +20,7 @@
 #include <sys/errno.h>
 #include "PadBattery.h"
 #include "PadSmemSleepStats.h"
+#include "PadUsbWakePolicy.h"
 
 extern "C" {
 int opd2404_sleep_ready = 0;
@@ -83,6 +84,7 @@ extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
 extern "C" bool opd2404_dp_is_ready(void) __attribute__((weak_import));
 extern "C" bool opd2404_external_power_connected(void) __attribute__((weak_import));
 extern "C" bool opd2404_sleep_usbin_online_raw(int *outOnline) __attribute__((weak_import));
+extern "C" bool opd2404_sleep_usbin_status_raw(uint32_t *outMask) __attribute__((weak_import));
 extern "C" bool opd2404_usb_active(void) __attribute__((weak_import));
 extern "C" bool opd2404_usb_device_enumerated(void) __attribute__((weak_import));
 extern "C" int opd2404_usb_get_role(void) __attribute__((weak_import));
@@ -183,6 +185,7 @@ volatile uint32_t gPowerWakes = 0;
 volatile uint32_t gChargerWakes = 0;
 volatile uint32_t gSpuriousHall = 0;
 volatile uint32_t gSpuriousUsb = 0;
+volatile uint32_t gSpuriousUsbGlitch = 0;
 volatile uint32_t gClamshellActive = 0;
 volatile uint32_t gClamshellEntries = 0;
 volatile uint32_t gWillSleepMsgs = 0;
@@ -327,36 +330,38 @@ int sleepShouldWake(uint32_t intid)
             gRtcArmed = opd2404_sleep_rtc_arm();
             if (!gRtcArmed) return 1;
         }
-        const uint32_t chgBefore = __atomic_load_n(&gChargerOnlineAtSleep, __ATOMIC_ACQUIRE);
-        int rawOnline = 0;
-        const bool haveRaw = (&opd2404_sleep_usbin_online_raw != nullptr) &&
-                             opd2404_sleep_usbin_online_raw(&rawOnline);
-        if (haveRaw) {
-            const bool chgNow = (rawOnline != 0);
-            if (chgNow != (chgBefore != 0)) {
-                int confirm = 0;
-                bool sampled = false;
-                for (unsigned i = 0; i < 3 && !sampled; ++i) {
-                    IODelay(500);
-                    sampled = opd2404_sleep_usbin_online_raw(&confirm);
+        const bool chgBefore = __atomic_load_n(&gChargerOnlineAtSleep, __ATOMIC_ACQUIRE) != 0U;
+        const bool usbBusy = (&opd2404_usb_device_enumerated != nullptr) && opd2404_usb_device_enumerated();
+        const auto readUsbWake = [](void *) -> PadUsbWakeSample {
+            if (&opd2404_sleep_usbin_status_raw != nullptr) {
+                uint32_t rawMask = 0U;
+                if (opd2404_sleep_usbin_status_raw(&rawMask)) {
+                    return opd2404_usb_wake_sample_from_raw(rawMask, false);
                 }
-                // 反向读数说明边沿抖动。总线暂不可用时保留首次插电事件，拔电仍需确认。
-                if (sampled ? (confirm != 0) != chgNow : !chgNow) return 0;
-                __atomic_store_n(&gChargerOnlineAtSleep, chgNow ? 1U : 0U, __ATOMIC_RELEASE);
+                return opd2404_usb_wake_sample_from_online(false, false);
             }
-            if (!chgBefore && chgNow) {
-                __atomic_store_n(&gWakeSource, kWakeCharger, __ATOMIC_RELEASE);
-                return 1;
+            int rawOnline = 0;
+            if (&opd2404_sleep_usbin_online_raw != nullptr &&
+                opd2404_sleep_usbin_online_raw(&rawOnline)) {
+                return opd2404_usb_wake_sample_from_online(true, rawOnline != 0);
             }
-            /* 空 USB-C 口双角色（DRP）翻转引起的无负载误唤醒过滤 */
-            const bool usbBusy = (&opd2404_usb_device_enumerated != nullptr) && opd2404_usb_device_enumerated();
-            if (!chgNow && !usbBusy) {
-                __atomic_fetch_add(&gSpuriousUsb, 1U, __ATOMIC_RELAXED);
-            }
-            return 0;
+            return opd2404_usb_wake_sample_from_online(false, false);
+        };
+        const auto delayUsbWakeUs = [](void *, uint32_t delayUs) {
+            IODelay(delayUs);
+        };
+        const PadUsbWakeDecision usbWake = opd2404_usb_wake_evaluate(
+            chgBefore, maintenance, usbBusy, readUsbWake, delayUsbWakeUs, nullptr);
+        if (usbWake.update_charger_online) {
+            __atomic_store_n(&gChargerOnlineAtSleep, usbWake.next_charger_online ? 1U : 0U, __ATOMIC_RELEASE);
         }
-        /* 若 SPMI 只读观察通道不可用，绝不依赖深睡期冻结的 GLINK 缓存吞掉未知插电中断 */
-        if (!maintenance && !chgBefore) {
+        if (usbWake.count_spurious_usb) {
+            __atomic_fetch_add(&gSpuriousUsb, 1U, __ATOMIC_RELAXED);
+        }
+        if (usbWake.outcome == PAD_USB_WAKE_OUTCOME_PLUG_GLITCH_REJECTED) {
+            __atomic_fetch_add(&gSpuriousUsbGlitch, 1U, __ATOMIC_RELAXED);
+        }
+        if (usbWake.should_wake) {
             __atomic_store_n(&gWakeSource, kWakeCharger, __ATOMIC_RELEASE);
             return 1;
         }
@@ -885,8 +890,9 @@ extern "C" unsigned opd2404_sleep_report(char *out, size_t size)
     if (n < 0 || static_cast<size_t>(n) >= size) return 0;
     size_t used = n;
     auto append = [&](int len) { if (len > 0) used += size_t(len) < size-used ? size_t(len) : size-used-1; };
-    append(snprintf(out+used, size-used, "  ready=%d veto=%u disk_fail=%u ipcc=%u rtc=%u\n",
-        __atomic_load_n(&opd2404_sleep_ready,__ATOMIC_ACQUIRE),gAborted,gDiskFailures,gDoorbells,gAlarmTicks));
+    append(snprintf(out+used, size-used, "  ready=%d veto=%u disk_fail=%u ipcc=%u rtc=%u usb_glitch=%u\n",
+        __atomic_load_n(&opd2404_sleep_ready,__ATOMIC_ACQUIRE),gAborted,gDiskFailures,gDoorbells,gAlarmTicks,
+        __atomic_load_n(&gSpuriousUsbGlitch,__ATOMIC_RELAXED)));
     if (gSmemMap) {
         const struct { const char *name; uint16_t host, item; } parts[] = {
             {"modem",1,605},{"wpss",13,605},{"adsp",2,606},{"cdsp",5,607},

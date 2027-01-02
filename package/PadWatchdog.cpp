@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "OriginalWatchdogABI.h"
 #include "PadGunyahWatchdog.h"
+#include "PadUsbWakePolicy.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
@@ -280,23 +281,34 @@ extern "C" bool opd2404_sleep_rtc_init() {
     return rtcReadCh && alarmReadCh && alarmWriteCh;
 }
 
+extern "C" bool opd2404_sleep_usbin_status_raw(uint32_t *outMask) {
+    if (!outMask || (!usbinReadCh && !typecReadCh)) return false;
+    bool usbinValid = false;
+    bool typecValid = false;
+    uint32_t usbinVal = 0;
+    uint32_t typecVal = 0;
+    // SCHG USBIN INT_RT_STS (0x10): bit 4 = USBIN_PLUGIN_RT_STS
+    if (usbinReadCh && rtcIo(usbinReadCh, OPD2404_SCHG_USBIN_INT_RT_STS_REG, &usbinVal, 1)) {
+        usbinValid = true;
+    }
+    // Linux qcom_pmic_typec_port.h TYPEC_MISC_STATUS (0x0B): bit 5 = VBUS_DETECTED (0x20)
+    if (typecReadCh && rtcIo(typecReadCh, OPD2404_TYPEC_MISC_STATUS_REG, &typecVal, 1)) {
+        typecValid = true;
+    }
+    if (!usbinValid && !typecValid) return false;
+    *outMask = opd2404_usb_wake_pack_raw(
+        usbinValid, static_cast<uint8_t>(usbinVal & 0xffu),
+        typecValid, static_cast<uint8_t>(typecVal & 0xffu));
+    return true;
+}
+
 extern "C" bool opd2404_sleep_usbin_online_raw(int *outOnline) {
-    if (!outOnline || (!usbinReadCh && !typecReadCh)) return false;
-    bool haveAny = false;
-    bool online = false;
-    uint32_t val = 0;
-    if (usbinReadCh && rtcIo(usbinReadCh, 0x10, &val, 1)) {
-        haveAny = true;
-        // SCHG USBIN INT_RT_STS (0x10): bit 4 = USBIN_PLUGIN_RT_STS
-        if (val & 0x10u) online = true;
-    }
-    if (typecReadCh && rtcIo(typecReadCh, 0x0b, &val, 1)) {
-        haveAny = true;
-        // Linux qcom_pmic_typec_port.c TYPEC_MISC_STATUS (0x0B): bit 5 = VBUS_DETECTED (0x20)
-        if (val & 0x20u) online = true;
-    }
-    if (!haveAny) return false;
-    *outOnline = online ? 1 : 0;
+    if (!outOnline) return false;
+    uint32_t rawMask = 0;
+    if (!opd2404_sleep_usbin_status_raw(&rawMask)) return false;
+    const PadUsbWakeSample sample = opd2404_usb_wake_sample_from_raw(rawMask, false);
+    if (!sample.read_ok) return false;
+    *outOnline = sample.online ? 1 : 0;
     return true;
 }
 
