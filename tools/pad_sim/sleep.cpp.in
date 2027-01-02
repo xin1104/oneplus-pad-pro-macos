@@ -1,0 +1,571 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Single-thread fault injection. No MMIO or real sleeps.
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <cerrno>
+#include <initializer_list>
+#include "PadRpmhVote.h"
+#include "PadRpmhSleepTcs.h"
+
+using IOSimpleLock = int;
+using IOInterruptState = int;
+static int mockLock;
+static void ensureLocks();
+int IOSimpleLockLockDisableInterrupt(int*) { return 0; }
+void IOSimpleLockUnlockEnableInterrupt(int*, int) {}
+namespace {
+// @RPM@
+static void ensureLocks() { gTableLock = &mockLock; }
+
+namespace camera {
+constexpr unsigned cam = OPD2404_RPMH_CLIENT_CAMERA, dpu = OPD2404_RPMH_CLIENT_DPU;
+struct {
+    unsigned arcAddr[4] = {0x30100, 0x30108, 0x30110, 0x50104};
+    unsigned arcNom[4] = {5, 5, 5, 0x60080020};
+    unsigned mm0Addr = 0x50100;
+    int err = 0;
+    bool votesPending = false, clocksTouched = false;
+} gCam;
+bool rpmhSend(unsigned n, const unsigned *a, const unsigned *v) {
+    for (unsigned i = 0; i < n; ++i) opd2404_rpmh_merge_write(cam, a[i], v[i]);
+    return true;
+}
+// @RELEASE@
+bool probe() {
+    // @VOTES@
+    return true;
+}
+void test() {
+    auto vote = opd2404_rpmh_merge_write;
+    constexpr unsigned commit = 1u << 30;
+    assert(probe());
+    // VRM/LDO writes in powerSensors(false) do not release ARC/BCM.
+    vote(cam, 0x40000, 0);
+    unsigned retained = 0, preserved = 0;
+    for (unsigned a : {gCam.mm0Addr, gCam.arcAddr[3]}) {
+        retained += vote(dpu, a, commit) == 0x60080020;
+        assert(vote(cam, a, commit) == commit);
+        for (unsigned k = 1; k <= 128; ++k) {
+            unsigned other = 0x60000000 | (k << 14) | k;
+            vote(dpu, a, other);
+            vote(cam, a, 0x60080020);
+            preserved += vote(cam, a, commit) == other;
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        const unsigned a = gCam.arcAddr[i];
+        retained += vote(dpu, a, 0) == 5;
+        assert(vote(cam, a, 0) == 0);
+    }
+    assert(retained == 5 && preserved == 256);
+    // Independent TCS sleep table. Do not infer collapse from lastAgg.
+    PadSleepCatalog c{};
+    c.count = 2;
+    c.bcm[0] = {gCam.mm0Addr, 0x60080020, 4, false};
+    c.bcm[1] = {gCam.arcAddr[3], 0x60080020, 4, false};
+    PadSleepPlan plan{};
+    assert(padSleepPlan(&c, true, &plan));
+    assert(plan.sleep[0].cmd[0].data == 0 && plan.sleep[0].cmd[1].data == commit);
+    assert(probe());
+    gCam.clocksTouched = true;
+    assert(!releaseUnclockedVotesLocked() && gCam.votesPending);
+    gCam.clocksTouched = false;
+    assert(releaseUnclockedVotesLocked() && !gCam.votesPending);
+    unsigned released = 0;
+    for (int i = 0; i < 3; ++i) released += vote(dpu, gCam.arcAddr[i], 0) == 0;
+    for (unsigned a : {gCam.mm0Addr, gCam.arcAddr[3]}) released += vote(dpu, a, commit) == commit;
+    printf("active_retained=%u dpu_preserved=%u tcs_invalidated=2 cam_released=%u ", retained, preserved, released);
+}
+}
+
+namespace gpu {
+constexpr int kIOReturnIOError = -1;
+uint32_t words[0x4000], padA750GbifQsb0Before, padA750GbifQsb0After, padA750GbifCxBefore, padA750GbifCxAfter;
+int dropped = -1;
+int rd(unsigned a, uint32_t &v) { v = words[a]; return 0; }
+int wr(unsigned a, uint32_t v) { if (int(a) != dropped) words[a] = v; return 0; }
+int program() {
+    // @GBIF@
+    return 0;
+}
+void test() {
+    unsigned missed = 0, caught = 0;
+    for (int i = -1; i < 5; ++i) {
+        for (auto &v : words) v = 0;
+        words[0x3c00] = 0x80123456;
+        dropped = i < 0 ? -1 : i == 4 ? 0x3c00 : 0x3c03 + i;
+        const int rc = program();
+        bool valid = words[0x3c00] == 0x20123456;
+        for (int j = 0; j < 4; ++j) valid &= words[0x3c03+j] == 0x71620;
+        if (i < 0) assert(!rc && valid);
+        else { missed += !rc && !valid; caught += rc == kIOReturnIOError && !valid; }
+    }
+    assert(caught == 5);
+    printf("gbif_silent_writes=%u gbif_full_check_detected=%u ", missed, caught);
+}
+}
+
+namespace pm {
+// @BOARD@
+// @MOCK@
+// @ACTIONS@
+using IOReturn = int;
+using natural_t = unsigned;
+using vm_size_t = unsigned long;
+enum { kIOReturnSuccess, kIOMessageSystemWillSleep, kIOMessageSystemWillNotSleep,
+       kIOMessageSystemWillPowerOn, kIOMessageSystemHasPoweredOn,
+       kIOMessageSystemWillRestart, kIOMessageSystemWillPowerOff, kWakeEventSource };
+struct IOPMrootDomain {
+    unsigned wakeClaims = 0, userActiveCalls = 0;
+    void claimSystemWakeEvent(void*, int, const char*) { ++wakeClaims; }
+    void requestUserActive(void*, const char*) { ++userActiveCalls; }
+};
+static IOPMrootDomain gRootDomain;
+struct IOService { static IOPMrootDomain *getPMRootDomain() { return &gRootDomain; } };
+static void opd2404_wdt_s2idle_resume() {}
+static unsigned dpShutdownCalls = 0;
+static void opd2404_dp_system_shutdown() { ++dpShutdownCalls; }
+static std::string trace;
+static int ungated, veto, restoreFault;
+static unsigned gDisplaySleepCalls, gDisplayWakeCalls, gDisplayWakeWhileSleeping, gHallRefreshes;
+static bool action(char step, bool sleep) {
+    if (!gSystemSleeping) ++ungated;
+    trace += sleep ? step : char(step + 'a' - 'A');
+    return sleep ? veto != step : restoreFault != step;
+}
+static void IOLog(const char*, ...) {}
+static int armcpu_spi_mask(unsigned, bool) { return 0; }
+static int opd2404_camera_set_torch(int) { return 0; }
+static bool opd2404_camera_system_sleep(bool b) { return action('C', b); }
+static bool opd2404_audio_system_sleep(bool b) { return action('A', b); }
+static bool opd2404_usb_system_sleep(bool b) { return action('U', b); }
+static bool opd2404_glink_system_sleep(bool b) { return action('G', b); }
+static bool opd2404_gpu_system_sleep(bool b) { return action('P', b); }
+static int opd2404_wifi_system_will_sleep() { return action('W', true) ? 0 : -1; }
+static void opd2404_wifi_system_did_wake(bool) { action('W', false); }
+static void opd2404_wifi_wow_kick_worker() {}
+static void opd2404_cpu_idle_set_sleep_pause(bool b) { action('I', b); }
+static void opd2404_sensors_system_sleep(bool b) { action('S', b); }
+static void opd2404_pencil_system_sleep(bool b) { action('N', b); }
+static void opd2404_display_sleep_request(bool sleep) {
+    if (sleep) {
+        ++gDisplaySleepCalls;
+        gGopAsleep = true;
+    } else {
+        ++gDisplayWakeCalls;
+        if (gSystemSleeping) ++gDisplayWakeWhileSleeping;
+        gGopAsleep = false;
+    }
+}
+static void opd2404_internal_panel_sleep_request(bool) {}
+static void opd2404_external_dp_sleep_request(bool) {}
+static void opd2404_bt_system_wake() {}
+static bool opd2404_clamshell_eligible() { return false; }
+static int opd2404_sensors_refresh_hall_on_wake() { ++gHallRefreshes; return 0; }
+static int opd2404_sensors_hall_closed() { return 0; }
+// @INTEREST@
+void notify(unsigned message) { sleepWakeInterest(nullptr, nullptr, message, nullptr, nullptr, 0); }
+void transactions() {
+    const std::string steps = "UCASNGWIP";
+    int errors = 0, badVeto = 0;
+    for (int final : {kIOMessageSystemWillNotSleep, kIOMessageSystemHasPoweredOn}) {
+        for (char fault : std::string("UCAGWP-")) {
+            veto = fault;
+            trace.clear();
+            notify(kIOMessageSystemWillSleep);
+            const bool ok = fault == '-';
+            std::string attempt = steps.substr(0, ok ? steps.size() : steps.find(fault) + 1);
+            std::string undo;
+            for (char c : attempt) undo = char(c + 'a' - 'A') + undo;
+            badVeto += gClientsReady != ok;
+            bool wrong = trace != (ok ? attempt : attempt + undo);
+            notify(final);
+            errors += wrong || trace != attempt + undo || gSystemSleeping;
+        }
+    }
+    printf("pm_order_errors=%d pm_veto_errors=%d ungated_restore=%d ", errors, badVeto, ungated);
+    veto = 0;
+}
+void test() {
+    unsigned waits = 0, collapses = 0, additionalVetoes = 0;
+    gButtonIrqRc = 0;
+    for (unsigned mask = 0; mask < 1024; ++mask) {
+        veto = (mask & 128) ? 'C' : (mask & 256) ? 'A' : (mask & 512) ? 'U' : 0;
+        notify(kIOMessageSystemWillSleep);
+        const bool admitted = gClientsReady;
+        gClientsReady = admitted && (mask & 1);
+        failWdt = mask & 2;
+        opd2404_sleep_ready = !!(mask & 4);
+        gWifiSuspendStatus = (mask & 8) ? -1 : 0;
+        mayPark = mask & 16;
+        commands = (mask & 32) ? 2 : -1;
+        failArm = mask & 64;
+        gRtcAvailable = true;
+        const unsigned old = unparks;
+        sleepPrepare();
+        const bool parked = gParked;
+        const bool ready = admitted && (mask & 63) == 53;
+        assert(opd2404_sleep_can_wait() == ready);
+        assert(opd2404_sleep_can_collapse() == (ready && !failArm));
+        waits += opd2404_sleep_can_wait();
+        collapses += opd2404_sleep_can_collapse();
+        additionalVetoes += opd2404_sleep_can_collapse() && (mask >> 7);
+        sleepRestore();
+        notify(kIOMessageSystemWillNotSleep);
+        assert(unparks == old + parked && !gParked && !gRtcArmed && !gPrepared);
+    }
+    transactions();
+    gGopAsleep = true;
+    printf("pm_matrix=1024 wait=%u collapse=%u model_veto=%u unpark=%u ",
+           waits, collapses, additionalVetoes, unparks);
+    gClientsReady = gRtcAvailable = mayPark = true;
+    failArm = failWdt = false;
+    gWifiSuspendStatus = 0;
+    commands = 2;
+    opd2404_sleep_ready = 1;
+    for (int n = 0; n < 3; ++n) {
+        charger = false;
+        sleepPrepare();
+        assert(opd2404_sleep_can_collapse());
+        charger = true;
+        samples = 0;
+        assert(!sleepShouldWake(kIpccIntid) && samples == 0);
+        assert(sleepShouldWake(513) && gWakeSource == kWakeCharger);
+        sleepRestore();
+    }
+    gClientsReady = false;
+    restoreFault = 'P';
+    trace.clear();
+    notify(kIOMessageSystemWillSleep);
+    notify(kIOMessageSystemWillSleep);
+    notify(kIOMessageSystemHasPoweredOn);
+    notify(kIOMessageSystemWillNotSleep);
+    assert(trace == "UCASNGWIPpiwgnsacu" && !gSystemSleeping && !opd2404_sleep_ready);
+    // Full wake-unblank invariants:
+    // 1) Transient GPU veto during WillSleep does NOT latch gClientRestoreFailed and defers unblank until !gSystemSleeping.
+    gClientRestoreFailed = false;
+    opd2404_sleep_ready = 1;
+    veto = 'P';
+    restoreFault = 'P';
+    gGopAsleep = false;
+    gDisplayWakeCalls = gDisplayWakeWhileSleeping = gHallRefreshes = gRootDomain.userActiveCalls = 0;
+    notify(kIOMessageSystemWillSleep);
+    assert(!gClientsReady && !gClientRestoreFailed && gDisplayWakeWhileSleeping == 0);
+    notify(kIOMessageSystemWillNotSleep);
+    assert(!gSystemSleeping && !gClientRestoreFailed && gDisplayWakeCalls == 1 && gDisplayWakeWhileSleeping == 0);
+    // 2) USB prepare veto -> HasPoweredOn MUST still refresh Hall, unblank display, and requestUserActive.
+    veto = 'U';
+    restoreFault = 0;
+    gGopAsleep = true;
+    gDisplayWakeCalls = gDisplayWakeWhileSleeping = gHallRefreshes = gRootDomain.userActiveCalls = 0;
+    notify(kIOMessageSystemWillSleep);
+    notify(kIOMessageSystemHasPoweredOn);
+    const unsigned usbVetoUnblank = (gHallRefreshes == 1 && gDisplayWakeCalls == 1 &&
+                                     gDisplayWakeWhileSleeping == 0 && gRootDomain.userActiveCalls == 1) ? 1u : 0u;
+    // 3) USB restore failure -> latches gClientRestoreFailed, yet HasPoweredOn STILL unblanks & calls requestUserActive.
+    veto = 0;
+    restoreFault = 'U';
+    gGopAsleep = true;
+    gDisplayWakeCalls = gDisplayWakeWhileSleeping = gHallRefreshes = gRootDomain.userActiveCalls = 0;
+    notify(kIOMessageSystemWillSleep);
+    notify(kIOMessageSystemHasPoweredOn);
+    const unsigned restoreFailUnblank = (gClientRestoreFailed && gHallRefreshes == 1 && gDisplayWakeCalls == 1 &&
+                                         gDisplayWakeWhileSleeping == 0 && gRootDomain.userActiveCalls == 1) ? 1u : 0u;
+    dpShutdownCalls = 0;
+    notify(kIOMessageSystemWillRestart);
+    notify(kIOMessageSystemWillPowerOff);
+    assert(dpShutdownCalls == 2);
+    printf("charger_cycles=3 restore_failures=%u wake_unblank_ok=%u ",
+           gRestoreFailures, usbVetoUnblank + restoreFailUnblank);
+}
+}
+
+namespace clients {
+// @DEFERRED@
+struct Session {
+    DeferredAltmode alt;
+    unsigned altmodeAckPort, altmodeRxCount, cmdHead, cmdTail, ucsiTxLen, cursor;
+    unsigned altmodeNeedAck;
+    bool altmodeNeedEnable, waiting, cmdWaiting;
+    struct { bool otgRequested, otgConfirmed; } chg;
+    int vbusBoostApplied;
+    bool prepareSleep, sleepSafe, pumpAttempt, pumpIcl, changed;
+    struct { void reset() {} } heat;
+    int link;
+};
+Session s{}, *activeSession = &s;
+struct Channel { bool up; } channel{}, *activeAudioChannel = &channel;
+bool glinkLock = true, glinkPaused;
+int elapsed, ackAfter;
+void IOLockLock(bool) {}
+void IOLockUnlock(bool) {}
+void IOLockWakeup(bool, bool*, bool) {}
+bool ucsiBusy;
+bool qcom_ucsi_can_pause() { return !ucsiBusy; }
+// @PAUSE@
+void IOSleep(int ms) {
+    elapsed += ms;
+    if (s.prepareSleep && elapsed >= ackAfter) {
+        s.sleepSafe = true;
+        confirmGlinkPause(&s);
+    }
+}
+void pumpStop(Session*) {}
+void opd2404_svooc_update(void*, void*) {}
+constexpr int QcomGlinkOk = 0;
+int sends;
+int qcom_glink_send(int*, Channel*, const void*, uint32_t) { ++sends; return 0; }
+uint32_t padDcvsState = 2, padGpuParked, padGpuSleepRequest;
+uint32_t padA750IfpcActive = 1, padA750IfpcState = 2, padA750ResetOobHeld, padA750ResetInProgress;
+bool awake = true;
+uint32_t padA750HfiPrevUnhealthy;
+bool padA750GxAwakeRaw() { return awake; }
+bool sleeping, portOk;
+uint32_t generation = 1, physGeneration = 1, connector = 1u << 19, lastW2, lastW3, deliveries, dpClears;
+bool opd2404_system_sleep_in_progress() { return sleeping; }
+bool opd2404_usb_port_ready() { return portOk; }
+bool qcom_ucsi_connection(uint32_t *gen, uint32_t *status) { *gen = generation; *status = connector; return true; }
+bool qcom_ucsi_phys_connection(uint32_t *gen, uint32_t *status) { *gen = physGeneration; *status = connector; return true; }
+void qcom_dwc3_altmode(int,int,int,int,unsigned,unsigned,unsigned w2,unsigned w3) {
+    assert(!sleeping && portOk);
+    lastW2 = w2; lastW3 = w3; ++deliveries;
+}
+void opd2404_dp_altmode_notify(int svid,int,int,int,unsigned,unsigned,unsigned,unsigned) {
+    assert(portOk && !sleeping);
+    if (svid == 0) ++dpClears;
+}
+void qcom_dwc3_orientation(int, unsigned) { assert(portOk && !sleeping); }
+// @ALT@
+uint64_t padPendingSubmitWake, padPendingInputWake, padPendingDisplayWait;
+bool padA750GraphicsLive = true, snapshot, padGovernorArmed;
+bool padA750IdleSnapshot(bool) { return snapshot; }
+uint64_t mach_absolute_time() { return 1; }
+using event_t = void*;
+void thread_wakeup(event_t) {}
+enum { THREAD_UNINT, THREAD_WAITING, THREAD_AWAKENED, THREAD_CONTINUE_NULL };
+uint32_t padGpuProxyErrors, padGpuParks, votes, blocks;
+int current_thread() { return 1; }
+int assert_wait(event_t, int) { return THREAD_WAITING; }
+void clear_wait(int, int) {}
+void thread_block(int) { ++blocks; }
+bool opd2404_rpmh_gpu_vote(unsigned) { ++votes; return true; }
+// @CLIENTS@
+void test() {
+    int accepted = 0, pausedTx = 0, latched = 0, ready = 0;
+    for (int i = 0; i < 32; ++i) {
+        s = {};
+        elapsed = 0;
+        s.chg.otgRequested = i & 1;
+        s.chg.otgConfirmed = i & 2;
+        s.vbusBoostApplied = !!(i & 4);
+        ackAfter = (i & 8) ? 3010 : 10;
+        channel.up = i & 16;
+        if (opd2404_glink_system_sleep(true)) {
+            ++accepted;
+            pausedTx += opd2404_adsp_audio_send("x", 1) == 0;
+        }
+        assert(opd2404_glink_system_sleep(false) && !glinkPaused && !s.prepareSleep);
+        padGpuParked = i & 1;
+        padPendingSubmitWake = i & 2;
+        padPendingInputWake = i & 4;
+        padPendingDisplayWait = i & 8;
+        snapshot = i & 16;
+        bool ok = opd2404_gpu_system_sleep(true);
+        ready += ok;
+        latched += !ok && padGpuSleepRequest;
+        assert(opd2404_gpu_system_sleep(false) && !padGpuSleepRequest);
+    }
+    assert(!sends);
+    s = {};
+    s.altmodeNeedAck = true;
+    elapsed = 0;
+    ackAfter = 1;
+    assert(!opd2404_glink_system_sleep(true) && !glinkPaused && !s.prepareSleep);
+    s = {};
+    s.cursor = 4;
+    assert(!opd2404_glink_system_sleep(true) && !glinkPaused && !s.prepareSleep);
+    s = {};
+    ucsiBusy = true;
+    assert(!opd2404_glink_system_sleep(true) && !glinkPaused && !s.prepareSleep);
+    ucsiBusy = false;
+    for (int stale = 0; stale < 3; ++stale) {
+        s = {};
+        connector = 1u << 19;
+        sleeping = true;
+        portOk = false;
+        queueAltmode(&s, 0xff01, 0, 1, 2, 0, 0, 0xc1, 1);
+        assert(s.altmodeNeedAck);
+        queueAltmode(&s, 0xff01, 0, 1, 2, 0, 0, 0x41, 2);
+        assert(s.altmodeNeedAck == 2 && s.alt.pending);
+        sleeping = false;
+        deliverAltmode(&s, true);
+        assert(s.alt.pending);
+        // Same-cable PD role/AltMode bit transitions bump board generation without changing physGeneration;
+        // deferred AltMode MUST still deliver rather than falsely clearing DP.
+        ++generation;
+        if (stale == 1) ++physGeneration;
+        if (stale == 2) connector = 0;
+        portOk = true;
+        deliverAltmode(&s, true);
+        deliverAltmode(&s, true);
+        assert(!s.alt.pending && s.altmodeNeedEnable == (stale != 0));
+    }
+    assert(deliveries == 1 && dpClears == 2 && lastW2 == 0xc1 && lastW3 == 2);
+    // Same-dock HPD low -> high coalescing while blocked MUST preserve HPD IRQ (bit 7 = 0x80) to invalidate old sink.
+    unsigned hpdLowHighOk = 0;
+    {
+        s = {};
+        connector = 1u << 19;
+        sleeping = true;
+        portOk = false;
+        lastW2 = 0;
+        queueAltmode(&s, 0xff01, 0, 1, 2, 0, 0, 0x01, 3); // HPD low (bit 6 = 0)
+        queueAltmode(&s, 0xff01, 0, 1, 2, 0, 0, 0x41, 4); // HPD high (bit 6 = 1, bit 7 = 0)
+        sleeping = false;
+        portOk = true;
+        deliverAltmode(&s, true);
+        hpdLowHighOk = (deliveries == 2 && (lastW2 & 0xc0u) == 0xc0u && lastW3 == 4) ? 1u : 0u;
+    }
+    padA750IfpcActive = 0; // IFPC was disabled by reset, but the hold is missing.
+    elapsed = 0;
+    bool resumed = opd2404_gpu_system_sleep(false);
+    assert(ready == 1 && accepted == 2);
+    printf("glink_paused=%d paused_tx=%d gpu_ready=%d failed_gpu_latched=%d "
+           "rollback_latched=%u resume_stuck_success=%d resume_wait_ms=%d\n",
+           accepted, pausedTx, ready, latched, padGpuSleepRequest,
+           resumed, elapsed);
+    unsigned unsafe = 0;
+    for (int mask = 0; mask < 16; ++mask) {
+        padA750ResetOobHeld = mask & 1;
+        padA750ResetInProgress = mask & 2;
+        padA750HfiPrevUnhealthy = !(mask & 4);
+        awake = mask & 8;
+        unsafe += opd2404_gpu_system_sleep(true) || padGpuSleepRequest;
+        unsafe += opd2404_gpu_system_sleep(false) != (mask == 13);
+    }
+    padA750ResetInProgress = 0;
+    padA750ResetOobHeld = 1;
+    padGpuSleepRequest = 1;
+    padPendingSubmitWake = padPendingDisplayWait = padPendingInputWake = 0;
+    assert(!padParkGpuGovernor(true) && padA750ResetOobHeld && !votes && !blocks);
+    padA750IfpcActive = 1;
+    padA750ResetOobHeld = padGpuSleepRequest = 0;
+    assert(!padParkGpuGovernor(true) && votes == 2 && !blocks); // cancelled just before park
+    padGpuSleepRequest = 1;
+    assert(padParkGpuGovernor(true) && votes == 4 && blocks == 1 && !padGpuParked);
+    assert(opd2404_gpu_system_sleep(false));
+    printf("oob_errors=%u alt_deliveries=%u hpd_low_high_ok=%u parks=%u ", unsafe, deliveries, hpdLowHighOk, blocks);
+}
+}
+namespace usb {
+enum { kRoleNone, kRoleDevice, kRoleHost };
+bool sleeping, powered, gSuperSpeed; bool *gHostNub;
+int gOrientation = 0, gRoleWanted = kRoleHost, gRoleApplied, gHostFault, gRoleLock = 1;
+uint32_t gcc[0x50020 / 4], refs[0x120 / 4];
+struct Region { uint32_t *va; } gGcc{gcc}, gTcsrMap{refs};
+enum { kUcsiReady, kUcsiAskStatus, kUcsiAckStatus, kUcsiSetDataHost, kUcsiAckDataHost, kUcsiFailed, kUcsiPartnerDfp = 1, kUcsiCciError = 1u << 30, kUcsiStatus = 0x10012 };
+struct Ucsi {
+    int state;
+    uint32_t connection_generation, buffer_bytes, cci, polling, status;
+    int connected, partner, status_valid, data_host_requested, data_host_error;
+} gUcsi{ kUcsiReady, 10, 48, 0, 0, 0, 0, 0, 0, 0, 0 };
+static bool gUcsiSuppressDataHost = false;
+uint32_t ucsi_command(Ucsi *u, int state, uint8_t*, unsigned cmd) {
+    assert(cmd == kUcsiStatus); u->state = state; return 64;
+}
+uint32_t ucsi_receive(Ucsi *u, const uint8_t *data, unsigned, uint8_t*) {
+    if (u->state == kUcsiAskStatus) {
+        if (*data == 2) { u->cci = kUcsiCciError; u->state = kUcsiAckStatus; return 64; }
+        if (*data) ++u->connection_generation;
+        u->cci = 0;
+        u->state = kUcsiAckStatus;
+        return 64;
+    }
+    u->cci = 0;
+    u->state = kUcsiReady;
+    return 0;
+}
+uint32_t ucsi_tick(Ucsi *u, uint8_t *) {
+    u->state = kUcsiReady;
+    return 0;
+}
+void ucsiStats() {}
+void cableChanged() {}
+int phyAccess, coreAccess;
+int gDeviceNub, gXdciPowerForced, kIOPMPowerOn, native_usb_stats[54];
+struct Controller {
+    int cable(bool) { return 0; }
+    int powerStateWillChangeTo(int, int, void*) { return 0; }
+    int setPowerState(int, void*) { return 0; }
+    int powerStateDidChangeTo(int, int, void*) { return 0; }
+} *gController;
+struct QcomDwc3Nub { static void route(int) {} };
+struct IOService {
+    static IOService *getResourceService() { return nullptr; }
+    void setProperty(const char*, const char*) {}
+};
+using IOLock = int;
+static int gMockQmpLock;
+static IOLock *IOLockAlloc() { return &gMockQmpLock; }
+static void IOLockFree(IOLock *) {}
+void IOLockLock(IOLock *) {}
+void IOLockUnlock(IOLock *) {}
+void IOLockLock(int) {}
+void IOLockUnlock(int) {}
+void IOSleep(int) {}
+bool opd2404_system_sleep_in_progress() { return sleeping; }
+void followOrientation() { ++phyAccess; }
+bool setCoreRole(int) { ++coreAccess; return true; }
+void enterHost() { gHostNub = &powered; }
+// @ROLE@
+void test() {
+    int early = 0;
+    gcc[0x39004 / 4] = gcc[0x50018 / 4] = 1u << 31;
+    for (int off : {0x39088, 0x39018, 0x3908c, 0x39024, 0x39028}) gcc[off / 4] = 1;
+    refs[0x108 / 4] = refs[0x118 / 4] = 1;
+    for (int mask = 0; mask < 8; ++mask) {
+        sleeping = mask & 1;
+        powered = mask & 2;
+        gRoleWanted = mask & 4 ? kRoleHost : kRoleNone;
+        phyAccess = coreAccess = 0;
+        gcc[0x39018 / 4] = powered ? 1u : 0x80000001u;
+        bool ok = enterRole(kRoleHost, gRoleEpoch);
+        if (mask == 6) assert(ok && phyAccess && coreAccess);
+        else early += phyAccess || coreAccess;
+    }
+    sleeping = false;
+    assert(!opd2404_usb_system_sleep(true)); // an active role vetoes collapse
+    gRoleWanted = kRoleNone;
+    { UsbPhyAccess access; assert(!access.allowed() && !opd2404_usb_sleep_ready()); }
+    assert(opd2404_usb_sleep_ready());
+    refs[0x108 / 4] = 0;
+    assert(!opd2404_usb_system_sleep(false) && !opd2404_usb_port_ready());
+    refs[0x108 / 4] = 1;
+    assert(opd2404_usb_system_sleep(false) && !opd2404_usb_port_ready() && !qcom_ucsi_can_pause());
+    uint8_t data[64] = {1};
+    sleeping = true;
+    assert(!qcom_ucsi_resume_scan(data));
+    sleeping = false;
+    assert(qcom_ucsi_resume_scan(data) && !qcom_ucsi_resume_scan(data));
+    uint32_t stale = gRoleEpoch;
+    assert(qcom_ucsi_receive(data, 64, data) && !opd2404_usb_port_ready());
+    assert(!qcom_ucsi_receive(data, 64, data) && opd2404_usb_port_ready() && qcom_ucsi_can_pause());
+    // UCSI CCI error during resume scan + timeout tick must recover gRefresh instead of wedging qcom_ucsi_can_pause().
+    assert(opd2404_usb_system_sleep(false) && !qcom_ucsi_can_pause());
+    assert(qcom_ucsi_resume_scan(data) == 64u);
+    uint8_t errData[64] = {2};
+    assert(qcom_ucsi_receive(errData, 64, data) == 64u); // CCI error -> re-arms kNeedStatus
+    assert(qcom_ucsi_tick(data) == 0u && !qcom_ucsi_can_pause());
+    assert(qcom_ucsi_resume_scan(data) == 64u);
+    assert(qcom_ucsi_tick(data) == 0u); // timeout while kReadingStatus -> falls back to kNeedStatus, retryable
+    assert(qcom_ucsi_resume_scan(data) == 64u);
+    assert(qcom_ucsi_receive(data, 64, data) == 64u);
+    assert(qcom_ucsi_receive(data, 64, data) == 0u && qcom_ucsi_can_pause());
+    gRoleWanted = kRoleHost;
+    assert(!enterRole(kRoleHost, stale) && roleCurrent(kRoleHost, gRoleEpoch));
+    printf("usb_early=%d usb_epoch=%u ucsi_recover=1 ", early, gRoleEpoch);
+}
+}
+int main() { usb::test(); camera::test(); gpu::test(); pm::test(); clients::test(); }
