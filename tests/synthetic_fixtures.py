@@ -310,6 +310,13 @@ def make_valid_adt_template(*, chip_id_bytes: bytes | None = None) -> tuple[byte
     fixups = assemble.BOARD["payload"]["text_fixups"]
     if fixups:
         chosen_props.append(("text-fixups", b"".join(row.encode("ascii") + b"\0" for row in fixups)))
+    kept_specs = assemble.BOARD.get("payload", {}).get("adt", {}).get("owned_memory_outside_reserved")
+    if kept_specs:
+        kept_blob = b"".join(
+            struct.pack("<QQ", int(item.split(":", 1)[0], 0), int(item.split(":", 1)[1], 0))
+            for item in kept_specs
+        )
+        chosen_props.append(("darwinboot-memory-outside-kept", kept_blob))
     asmb_props = [
         ("name", b"asmb\0"),
         ("lp-sip0", struct.pack("<Q", 0)),

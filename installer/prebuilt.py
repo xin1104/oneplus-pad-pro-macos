@@ -689,13 +689,31 @@ _AKS_DEFAULTS = {"no-effaceable-storage": 1, **_AKS_OPTIONS}
 _AUTH_BOOT_OPTIONS = {"offline-key-events": 1, "aks": 1, "aks-sls": 3, "acm_fastsim": 1}
 
 
+_FORBIDDEN_RELEASE_BOOT_KEYS = (
+    "wifi-aj",
+    "pad-attempt",
+    "opd2404-panic-to-android",
+    "opd2404-autoverify-sec",
+    "audio-pa",
+    "opd2404-blackbox-pa",
+)
+_LOCKED_ZERO_RELEASE_BOOT_KEYS = (
+    "opd2404-reclaim-kernel",
+    "opd2404-reclaim-mpss",
+    "opd2404-reclaim-mask",
+    "opd2404-reclaim-rw",
+)
+
+
 def audit_kernel_args(value):
     if isinstance(value, dict):
         for key, entry in value.items():
             if re.fullmatch(r"text-fixup(?:[0-9]+|s)?", key):
                 raise ComplianceError("正式包的指令修正只能来自板级 ADT 清单")
-            if key in ("wifi-aj", "pad-attempt", "opd2404-panic-to-android", "opd2404-autoverify-sec"):
+            if key in _FORBIDDEN_RELEASE_BOOT_KEYS:
                 raise ComplianceError(f"正式启动配置禁止 {key}")
+            if key in _LOCKED_ZERO_RELEASE_BOOT_KEYS and str(entry).strip() != "0":
+                raise ComplianceError(f"正式启动配置禁止开启实验回收参数 {key}")
             if key == "kern.maxvnodes" or (key == "sleep-disabled" and entry != 1):
                 raise ComplianceError(f"正式启动配置冲突 {key}")
             if key in _AKS_DEFAULTS and (type(entry) is not int or entry != _AKS_DEFAULTS[key]):
@@ -706,11 +724,13 @@ def audit_kernel_args(value):
             audit_kernel_args(entry)
     elif isinstance(value, str):
         for word in re.split(r"[\s\x00]+", value):
-            key, _, option = word.partition("=")
+            key, sep, option = word.partition("=")
             if re.fullmatch(r"text-fixup(?:[0-9]+|s)?", key):
                 raise ComplianceError("正式包的指令修正只能来自板级 ADT 清单")
-            if key in ("wifi-aj", "pad-attempt", "opd2404-panic-to-android", "opd2404-autoverify-sec"):
+            if key in _FORBIDDEN_RELEASE_BOOT_KEYS:
                 raise ComplianceError(f"正式启动参数禁止 {key}")
+            if key in _LOCKED_ZERO_RELEASE_BOOT_KEYS and (not sep or option != "0"):
+                raise ComplianceError(f"正式启动参数禁止开启实验回收参数 {key}")
             if key == "kern.maxvnodes":
                 raise ComplianceError("正式启动参数禁止覆盖动态 vnode 缓存大小")
             expected = {"sleep-disabled": "1", "ethernet": "1", "opd2404-wifi-pcie": "4",
@@ -792,7 +812,77 @@ def audit_boot_config(text, *, allow_legacy_rollback: bool = False):
     return text
 
 
-def audit_adt_runtime(data, *, nodes=None):
+def _range_covered(req_base: int, req_size: int, intervals: list[tuple[int, int]]) -> bool:
+    cur = req_base
+    target = req_base + req_size
+    for base, end in intervals:
+        if end <= cur:
+            continue
+        if base > cur:
+            return False
+        if end >= target:
+            return True
+        cur = end
+    return cur >= target
+
+
+def audit_adt_outside_kept(data, *, nodes=None):
+    """核验 /chosen/darwinboot-memory-outside-kept 完整覆盖板级固定保护区并符合 16 KiB 对齐。"""
+    from .assemble import BOARD, _walk_adt
+
+    if nodes is None:
+        nodes = {}
+        if _walk_adt(data, 0, (), nodes)[0] != len(data):
+            raise ComplianceError("ADT 长度不匹配")
+    chosen = nodes.get(("chosen",), (None, None, None, {}))[3]
+    meta = chosen.get("darwinboot-memory-outside-kept")
+    if not meta:
+        raise ComplianceError("正式 ADT 缺少 /chosen/darwinboot-memory-outside-kept 低址硬保护表")
+    off, size = meta
+    if size <= 0 or (size % 16) != 0 or size > 64 * 16:
+        raise ComplianceError(f"正式 ADT /chosen/darwinboot-memory-outside-kept 长度非法 ({size})")
+    parsed: list[tuple[int, int]] = []
+    for idx in range(0, size, 16):
+        base, length = struct.unpack_from("<QQ", data, off + idx)
+        if base <= 0 or length <= 0 or (base & 0x3FFF) != 0 or (length & 0x3FFF) != 0:
+            raise ComplianceError(f"正式 ADT /chosen/darwinboot-memory-outside-kept 含未按 16 KiB 对齐的区间 {base:#x}+{length:#x}")
+        end = base + length
+        if end > (1 << 64):
+            raise ComplianceError(f"正式 ADT /chosen/darwinboot-memory-outside-kept 区间溢出 {base:#x}+{length:#x}")
+        parsed.append((base, end))
+    parsed.sort()
+    merged: list[tuple[int, int]] = []
+    for base, end in parsed:
+        if merged and base <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((base, end))
+    specs = BOARD.get("payload", {}).get("adt", {}).get("owned_memory_outside_reserved")
+    if not specs:
+        raise ComplianceError("board.toml 缺少 payload.adt.owned_memory_outside_reserved")
+    for item in specs:
+        base_s, sep, size_s = str(item).partition(":")
+        if not sep:
+            raise ComplianceError(f"board.toml owned_memory_outside_reserved 格式无效 {item!r}")
+        req_base, req_size = int(base_s.strip(), 0), int(size_s.strip(), 0)
+        if not _range_covered(req_base, req_size, merged):
+            raise ComplianceError(
+                f"正式 ADT /chosen/darwinboot-memory-outside-kept 未完整覆盖必选保护区 {req_base:#x}+{req_size:#x}"
+            )
+    dram_base_meta = chosen.get("dram-base")
+    dram_size_meta = chosen.get("dram-size")
+    win_size_meta = chosen.get("darwinboot-memory-size")
+    if dram_base_meta and dram_size_meta and win_size_meta:
+        if dram_base_meta[1] != 8 or dram_size_meta[1] != 8 or win_size_meta[1] != 8:
+            raise ComplianceError("正式 ADT DRAM 包络字段宽度非法")
+        dram_base = int.from_bytes(data[dram_base_meta[0]:dram_base_meta[0] + 8], "little")
+        dram_size = int.from_bytes(data[dram_size_meta[0]:dram_size_meta[0] + 8], "little")
+        win_size = int.from_bytes(data[win_size_meta[0]:win_size_meta[0] + 8], "little")
+        if dram_base == 0 or dram_size == 0 or win_size == 0 or win_size > dram_size:
+            raise ComplianceError("正式 ADT DRAM 包络字段值非法")
+
+
+def audit_adt_runtime(data, *, nodes=None, require_outside_kept: bool = True):
     """空白模板和继承本机身份后的设备树必须使用相同的启动策略。"""
     from .assemble import _walk_adt, audit_text_fixups
 
@@ -804,6 +894,8 @@ def audit_adt_runtime(data, *, nodes=None):
         audit_text_fixups(data, nodes=nodes)
     except ValueError as exc:
         raise ComplianceError(str(exc)) from exc
+    if require_outside_kept:
+        audit_adt_outside_kept(data, nodes=nodes)
     defaults = nodes.get(("defaults",), (None, None, None, {}))[3]
     required = {"sleep-disabled": 1, **_AKS_DEFAULTS, "opd2404-wifi-pcie": 4}
     pos, size = defaults.get("opd2404-panel-120hz", (0, 0))
@@ -817,7 +909,7 @@ def audit_adt_runtime(data, *, nodes=None):
         raise ComplianceError("正式 ADT 禁止覆盖 XNU 动态 vnode 缓存大小")
 
 
-def audit_adt_template(data: bytes, offsets: dict) -> None:
+def audit_adt_template(data: bytes, offsets: dict, *, require_outside_kept: bool = True) -> None:
     """强制验证模板 kernel.macho.adt 为完整结构化 Apple Device Tree，且身份/内存/蓝牙属性精确对齐。"""
     from .assemble import _encode_identity_field, _walk_adt, derive_device_identity
 
@@ -845,7 +937,7 @@ def audit_adt_template(data: bytes, offsets: dict) -> None:
     if consumed != len(data) or () not in nodes or ("chosen",) not in nodes or ("arm-io", "bluetooth") not in nodes:
         raise ComplianceError("模板 kernel.macho.adt 未被完整消费或缺少根节点、/chosen、/arm-io/bluetooth 必需节点")
 
-    audit_adt_runtime(data, nodes=nodes)
+    audit_adt_runtime(data, nodes=nodes, require_outside_kept=require_outside_kept)
     chosen_props = nodes[("chosen",)][3]
     if any("wifi-aj" in node[3] for node in nodes.values()):
         raise ComplianceError("正式 ADT 禁止启用诊断自动加入 wifi-aj")

@@ -5,6 +5,7 @@ import json
 import re
 import struct
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -279,13 +280,77 @@ def _upsert_node_prop(data, node_path, prop_name, blob):
     if prop_name in props:
         off, length, prop_start, prop_span = props[prop_name]
         if bytes(data[off:off + length]) == blob:
-            return
+            return False
         data[prop_start:prop_start + prop_span] = packed
     else:
         struct.pack_into("<I", data, start, count + 1)
         data[props_end:props_end] = packed
     if _walk_adt(data, 0)[0] != len(data):
         raise ValueError(f"Corrupted ADT after {prop_name} insertion")
+    return True
+
+
+def parse_outside_kept_specs(specs):
+    """解析并校验 16 KiB 对齐、升序且互不重叠的 (base, size) 低址保护区间清单。"""
+    if not isinstance(specs, (list, tuple)) or not specs:
+        raise ValueError("Missing owned_memory_outside_reserved entries")
+    ranges = []
+    prev_end = 0
+    for item in specs:
+        if isinstance(item, str):
+            base_s, sep, size_s = item.partition(":")
+            if not sep:
+                raise ValueError(f"Invalid outside kept range {item!r}")
+            base, size = int(base_s.strip(), 0), int(size_s.strip(), 0)
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            base, size = int(item[0]), int(item[1])
+        else:
+            raise ValueError(f"Invalid outside kept range entry {item!r}")
+        if base <= 0 or size <= 0 or (base & 0x3FFF) != 0 or (size & 0x3FFF) != 0:
+            raise ValueError(f"Outside kept range must be positive and 16 KiB aligned: {base:#x}+{size:#x}")
+        end = base + size
+        if end > (1 << 64) or base < prev_end:
+            raise ValueError(f"Outside kept ranges must be sorted and disjoint: {base:#x}+{size:#x}")
+        ranges.append((base, size))
+        prev_end = end
+    return tuple(ranges)
+
+
+def load_board_outside_kept_ranges(board_path=None):
+    path = ROOT / "board.toml" if board_path is None else Path(board_path)
+    board = tomllib.loads(path.read_text(encoding="utf-8"))
+    specs = board.get("payload", {}).get("adt", {}).get("owned_memory_outside_reserved")
+    return parse_outside_kept_specs(specs)
+
+
+def pack_board_outside_kept(ranges=None):
+    resolved = load_board_outside_kept_ranges() if ranges is None else parse_outside_kept_specs(ranges)
+    return b"".join(struct.pack("<QQ", base, size) for base, size in resolved)
+
+
+def add_board_outside_kept(data, *, ranges=None):
+    """向设备树 /chosen 写入板级低址硬保护表 darwinboot-memory-outside-kept，返回是否发生字节变化。"""
+    if not isinstance(data, bytearray):
+        raise TypeError("Expected mutable bytearray ADT")
+    blob = pack_board_outside_kept(ranges)
+    return _upsert_node_prop(data, ("chosen",), "darwinboot-memory-outside-kept", blob)
+
+
+def read_board_outside_kept(data):
+    """读取 ADT /chosen/darwinboot-memory-outside-kept 的 (base, size) 元组列表；不存在时返回 None。"""
+    nodes = {}
+    if _walk_adt_all(data, 0, (), nodes) != len(data):
+        raise ValueError("Unexpected ADT length while reading darwinboot-memory-outside-kept")
+    chosen = nodes.get(("chosen",))
+    if not chosen or "darwinboot-memory-outside-kept" not in chosen[3]:
+        return None
+    off, length, _prop_start, _prop_span = chosen[3]["darwinboot-memory-outside-kept"]
+    if length == 0 or (length % 16) != 0:
+        raise ValueError(f"Invalid darwinboot-memory-outside-kept byte length: {length}")
+    return tuple(
+        struct.unpack_from("<QQ", data, off + idx)
+        for idx in range(0, length, 16)
+    )
 
 
 def add_board_project_version(data, *, version=None):
@@ -382,8 +447,14 @@ def add_board_cpu_topology(data, *, clusters=SM8650_CPU_CLUSTERS):
 
 
 def apply_board_adt_enhancements(data, *, version=None):
-    """统一执行平板 ADT 增强：清除刘海遮挡残留、注入项目版本、补齐 CPU 簇拓扑。"""
+    """统一执行平板 ADT 增强：清除刘海遮挡残留、写入低址硬保护表、注入项目版本、补齐 CPU 簇拓扑。"""
     removed = strip_occluded_display(data)
+    kept_changed = add_board_outside_kept(data)
     ver = add_board_project_version(data, version=version)
     topo = add_board_cpu_topology(data)
-    return {"removed_occluded": removed, "project_version": ver, "cpu_topology": topo}
+    return {
+        "removed_occluded": removed,
+        "outside_kept_changed": kept_changed,
+        "project_version": ver,
+        "cpu_topology": topo,
+    }

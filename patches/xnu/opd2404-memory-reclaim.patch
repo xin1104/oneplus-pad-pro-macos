@@ -1,0 +1,108 @@
+From: OPD2404 Memory Reclaim <opd2404@local>
+Subject: [PATCH] arm64: hook board-verified low-DDR reclaim into ml_adopt_outside_memory
+
+Allow OPD2404 (XNU_PAD_DIRECT_UFS) to supply additional low-DDR ranges
+verified against the live ABL Entry FDT and /chosen/darwinboot-memory-outside-kept
+during ml_adopt_outside_memory(), using the exact same pmap_adopt_outside_page()
+and vm_page_create_canonical() path before max_mem is finalized.
+Supports per-region attribution and optional boot-time per-4 KiB physical
+write-flush-readback-zero validation (opd2404-reclaim-rw=1).
+Default-off unless explicitly enabled by boot-arg; fail-closed on any guard violation.
+---
+ osfmk/arm64/machine_routines.c | 79 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 79 insertions(+)
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -2368,11 +2368,90 @@
+ 			if (kr != KERN_SUCCESS) {
+ 				refused++;
+ 				continue;
+ 			}
+ 			vm_page_create_canonical(pn);
+ 			adopted++;
+ 		}
+ 	}
++#if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
++	extern pmap_paddr_t arm_vm_outside_base, arm_vm_outside_end;
++	extern uint32_t opd2404_reclaim_collect_ranges(pmap_paddr_t span_low, pmap_paddr_t span_high,
++	    pmap_paddr_t *bases, pmap_paddr_t *ends, uint8_t *regions, uint32_t max_ranges,
++	    bool *rw_check_out);
++	extern void opd2404_reclaim_record_region(uint8_t region, uint32_t adopted_pages,
++	    uint32_t refused_pages, uint32_t rw_err_pages);
++	extern void opd2404_reclaim_record_adopted(uint32_t pages, uint32_t refused_pages,
++	    uint32_t rw_err_pages);
++	if (arm_vm_outside_end > arm_vm_outside_base) {
++		pmap_paddr_t rbases[16], rends[16];
++		uint8_t rtags[16];
++		bool rw_check = false;
++		const uint32_t rcount = opd2404_reclaim_collect_ranges(
++		    arm_vm_outside_base, arm_vm_outside_end, rbases, rends, rtags, 16, &rw_check);
++		uint32_t radopted = 0, rrefused = 0, rrwerr = 0;
++
++		for (uint32_t r = 0; r < rcount && r < 16; r++) {
++			uint32_t seg_adopted = 0, seg_refused = 0, seg_rwerr = 0;
++			for (pmap_paddr_t pa = rbases[r]; pa < rends[r]; pa += PAGE_SIZE) {
++				const ppnum_t pn = (ppnum_t)atop(pa);
++				const kern_return_t kr = pmap_adopt_outside_page(pn);
++
++				if (kr == KERN_PROTECTION_FAILURE) {
++					seg_refused += (uint32_t)atop(rends[r] - pa);
++					break;
++				}
++				if (kr != KERN_SUCCESS) {
++					seg_refused++;
++					continue;
++				}
++				if (rw_check) {
++					volatile uint64_t *vp = (volatile uint64_t *)phystokv(pa);
++					const uint64_t pat0 = 0xA55A5AA5C33C3CC3ULL ^ (uint64_t)pa;
++					const uint64_t pat1 = ~pat0;
++					const size_t offs[4] = { 0, 512, 1024, 1536 };
++					bool ok = true;
++					for (unsigned int k = 0; k < 4; k++) {
++						const uint64_t expect = (k & 1) ? pat1 : pat0;
++						volatile uint64_t *p = vp + offs[k];
++						*p = expect;
++						__asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
++					}
++					__asm__ volatile("dsb sy" : : : "memory");
++					for (unsigned int k = 0; k < 4; k++) {
++						const uint64_t expect = (k & 1) ? pat1 : pat0;
++						volatile uint64_t *p = vp + offs[k];
++						if (*p != expect) {
++							ok = false;
++						}
++						*p = 0ULL;
++						__asm__ volatile("dc cvac, %0" : : "r"(p) : "memory");
++					}
++					__asm__ volatile("dsb sy" : : : "memory");
++					if (!ok) {
++						seg_rwerr += (uint32_t)atop(rends[r] - pa);
++						break;
++					}
++				}
++				vm_page_create_canonical(pn);
++				seg_adopted++;
++			}
++			radopted += seg_adopted;
++			rrefused += seg_refused;
++			rrwerr += seg_rwerr;
++			opd2404_reclaim_record_region(rtags[r], seg_adopted, seg_refused, seg_rwerr);
++			printf("opd2404 reclaim r%u [%#llx..%#llx): adopted=%u refused=%u rw_err=%u\n",
++			    (unsigned)rtags[r], (unsigned long long)rbases[r], (unsigned long long)rends[r],
++			    seg_adopted, seg_refused, seg_rwerr);
++		}
++		adopted += radopted;
++		refused += rrefused;
++		opd2404_reclaim_record_adopted(radopted, rrefused, rrwerr);
++		if (radopted != 0 || rrefused != 0 || rrwerr != 0) {
++			printf("opd2404 memory reclaim: %u pages adopted, %u refused, %u rw_err\n",
++			    radopted, rrefused, rrwerr);
++		}
++	}
++#endif
+ 	if (adopted != 0) {
+ 		uint64_t bytes = ptoa_64(adopted);
+ 		uint32_t report = UINT32_MAX;
