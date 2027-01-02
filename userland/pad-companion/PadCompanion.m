@@ -736,8 +736,24 @@ static BOOL PadOskVisible(void) {
     return isEnabled && isEnabled();
 }
 
+static double gOskPrefsLastSyncSec = 0.0;
+static double gRotatePrefsLastSyncSec = 0.0;
+
+static void PadInvalidateExternalPrefsSyncCache(void) {
+    gOskPrefsLastSyncSec = 0.0;
+    gRotatePrefsLastSyncSec = 0.0;
+}
+
+static void PadSyncPrefsDomainIfStale(CFStringRef domain, double *lastSyncSec, double minIntervalSec) {
+    double now = CaihongMonotonicSeconds();
+    if (*lastSyncSec <= 0.0 || (now - *lastSyncSec) >= minIntervalSec) {
+        CFPreferencesAppSynchronize(domain);
+        *lastSyncSec = now;
+    }
+}
+
 static BOOL PadOskFocusModeEnabled(void) {
-    CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+    PadSyncPrefsDomainIfStale(CFSTR(OPD2404_OSK_PREFS_DOMAIN), &gOskPrefsLastSyncSec, 2.0);
     id val = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR(OPD2404_OSK_PREFS_MODE_KEY),
                                                          CFSTR(OPD2404_OSK_PREFS_DOMAIN)));
     if ([val isKindOfClass:[NSString class]]) {
@@ -757,12 +773,14 @@ static BOOL PadSetOskFocusModeEnabled(BOOL focusMode) {
                                  kCFBooleanTrue,
                                  CFSTR(OPD2404_OSK_PREFS_DOMAIN));
     }
-    return CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN)) &&
-           notify_post(OPD2404_OSK_NOTIFY_NAME) == NOTIFY_STATUS_OK;
+    BOOL ok = CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN)) &&
+              notify_post(OPD2404_OSK_NOTIFY_NAME) == NOTIFY_STATUS_OK;
+    gOskPrefsLastSyncSec = CaihongMonotonicSeconds();
+    return ok;
 }
 
 static NSString *PadReadOskLayoutMode(void) {
-    CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+    PadSyncPrefsDomainIfStale(CFSTR(OPD2404_OSK_PREFS_DOMAIN), &gOskPrefsLastSyncSec, 2.0);
     id raw = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR(OPD2404_OSK_PREFS_LAYOUT_KEY),
                                                          CFSTR(OPD2404_OSK_PREFS_DOMAIN)));
     if ([raw isKindOfClass:[NSString class]] && ((NSString *)raw).length > 0) {
@@ -776,6 +794,7 @@ static NSString *PadReadOskLayoutMode(void) {
                                  strcmp(norm, "floating") == 0 ? CFSTR("floating") : CFSTR("docked"),
                                  CFSTR(OPD2404_OSK_PREFS_DOMAIN));
         CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+        gOskPrefsLastSyncSec = CaihongMonotonicSeconds();
         return [NSString stringWithUTF8String:norm];
     }
     return @"docked";
@@ -788,13 +807,14 @@ static NSString *PadWriteOskLayoutMode(NSString *modeKey) {
                              strcmp(norm, "floating") == 0 ? CFSTR("floating") : CFSTR("docked"),
                              CFSTR(OPD2404_OSK_PREFS_DOMAIN));
     CFPreferencesAppSynchronize(CFSTR(OPD2404_OSK_PREFS_DOMAIN));
+    gOskPrefsLastSyncSec = CaihongMonotonicSeconds();
     [[NSUserDefaults standardUserDefaults] setObject:normalized forKey:@OPD2404_COMPANION_PREF_OSK_LAYOUT];
     notify_post(OPD2404_OSK_NOTIFY_NAME);
     return normalized;
 }
 
 static BOOL PadAutoRotateIsLocked(void) {
-    CFPreferencesAppSynchronize(CFSTR(OPD2404_ROTATE_PREFS_DOMAIN));
+    PadSyncPrefsDomainIfStale(CFSTR(OPD2404_ROTATE_PREFS_DOMAIN), &gRotatePrefsLastSyncSec, 2.0);
     Boolean valid = false;
     Boolean locked = CFPreferencesGetAppBooleanValue(CFSTR(OPD2404_ROTATE_PREFS_KEY),
                                                      CFSTR(OPD2404_ROTATE_PREFS_DOMAIN), &valid);
@@ -803,7 +823,7 @@ static BOOL PadAutoRotateIsLocked(void) {
 }
 
 static int PadAutoRotateLockedDegrees(void) {
-    CFPreferencesAppSynchronize(CFSTR(OPD2404_ROTATE_PREFS_DOMAIN));
+    PadSyncPrefsDomainIfStale(CFSTR(OPD2404_ROTATE_PREFS_DOMAIN), &gRotatePrefsLastSyncSec, 2.0);
     Boolean valid = false;
     CFIndex deg = CFPreferencesGetAppIntegerValue(CFSTR(OPD2404_ROTATE_PREFS_DEGREES_KEY),
                                                   CFSTR(OPD2404_ROTATE_PREFS_DOMAIN), &valid);
@@ -1542,8 +1562,10 @@ static BOOL PadSetAutoRotateMode(BOOL locked, int lockedDegrees) {
         CFPreferencesSetAppValue(CFSTR(OPD2404_ROTATE_PREFS_DEGREES_KEY), NULL,
                                  CFSTR(OPD2404_ROTATE_PREFS_DOMAIN));
     }
-    return CFPreferencesAppSynchronize(CFSTR(OPD2404_ROTATE_PREFS_DOMAIN)) &&
-           notify_post(OPD2404_ROTATE_NOTIFY_NAME) == NOTIFY_STATUS_OK;
+    BOOL ok = CFPreferencesAppSynchronize(CFSTR(OPD2404_ROTATE_PREFS_DOMAIN)) &&
+              notify_post(OPD2404_ROTATE_NOTIFY_NAME) == NOTIFY_STATUS_OK;
+    gRotatePrefsLastSyncSec = CaihongMonotonicSeconds();
+    return ok;
 }
 
 static void PadPostOskLayoutMode(NSString *modeKey) {
@@ -1880,6 +1902,7 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, strong) dispatch_queue_t otaPollQueue;
 @property (nonatomic, strong) dispatch_queue_t telemetryQueue;
 @property (nonatomic, assign) BOOL telemetryInFlight;
+@property (nonatomic, assign) BOOL telemetryPendingRefresh;
 @property (nonatomic, assign) BOOL otaPollInFlight;
 @property (nonatomic, assign) BOOL bootPollInFlight;
 @property (nonatomic, assign) BOOL otaCommandPending;
@@ -1897,6 +1920,10 @@ static NSImage *PadCreateMenuBarIcon(void) {
 @property (nonatomic, strong) dispatch_queue_t axQueue;
 @property (nonatomic, strong) id<NSObject> popoverActivity;
 @property (nonatomic, strong) id popoverGlobalClickMonitor;
+@property (nonatomic, strong) id popoverLocalKeyMonitor;
+@property (nonatomic, assign) double popoverClosedAtSec;
+@property (nonatomic, assign) NSInteger popoverClosedEventNumber;
+@property (nonatomic, assign) BOOL popoverCloseRecorded;
 @property (nonatomic, assign) BOOL pendingStatusBarRenderAfterScroll;
 @property (nonatomic, assign) BOOL initialPanelPrimed;
 @end
@@ -2006,41 +2033,147 @@ static void PadWriteDisableAutoUpdateCheckPref(BOOL disabled) {
              object:nil];
 }
 
+static NSInteger PadMouseClickEventNumber(NSEvent *ev) {
+    if (!ev) return 0;
+    switch (ev.type) {
+        case NSEventTypeLeftMouseDown:
+        case NSEventTypeLeftMouseUp:
+        case NSEventTypeRightMouseDown:
+        case NSEventTypeRightMouseUp:
+        case NSEventTypeOtherMouseDown:
+        case NSEventTypeOtherMouseUp:
+            return ev.eventNumber;
+        default:
+            return 0;
+    }
+}
+
+typedef struct {
+    double closedAtMonoSec;
+    NSInteger closedEventNumber;
+    BOOL hasPendingCloseRecord;
+} PadPopoverCloseGuard;
+
+static void PadPopoverResetCloseGuard(PadPopoverCloseGuard *guard) {
+    if (!guard) return;
+    guard->closedAtMonoSec = 0.0;
+    guard->closedEventNumber = 0;
+    guard->hasPendingCloseRecord = NO;
+}
+
+static void PadPopoverRecordClose(PadPopoverCloseGuard *guard, NSEvent *ev, double nowMono) {
+    if (!guard) return;
+    const NSInteger evNum = PadMouseClickEventNumber(ev);
+    if (!guard->hasPendingCloseRecord) {
+        guard->closedAtMonoSec = nowMono;
+        guard->closedEventNumber = evNum;
+        guard->hasPendingCloseRecord = YES;
+    } else if (guard->closedEventNumber == 0 && evNum != 0) {
+        guard->closedEventNumber = evNum;
+    }
+}
+
+static BOOL PadPopoverShouldSuppressReopen(PadPopoverCloseGuard *guard,
+                                           NSEvent *ev,
+                                           double nowMono,
+                                           double debounceSec) {
+    if (!guard || !guard->hasPendingCloseRecord) return NO;
+    const double elapsed = nowMono - guard->closedAtMonoSec;
+    if (elapsed < 0.0 || elapsed >= debounceSec) {
+        PadPopoverResetCloseGuard(guard);
+        return NO;
+    }
+    const NSInteger evNum = PadMouseClickEventNumber(ev);
+    if (evNum != 0 && guard->closedEventNumber != 0) {
+        const BOOL sameClick = (evNum == guard->closedEventNumber);
+        PadPopoverResetCloseGuard(guard);
+        return sameClick;
+    }
+    return YES;
+}
+
+- (void)recordPopoverCloseFromCurrentEvent {
+    [self recordPopoverCloseWithEvent:[NSApp currentEvent]];
+}
+
+- (void)recordPopoverCloseWithEvent:(NSEvent *)event {
+    PadPopoverCloseGuard guard = {
+        .closedAtMonoSec = self.popoverClosedAtSec,
+        .closedEventNumber = self.popoverClosedEventNumber,
+        .hasPendingCloseRecord = self.popoverCloseRecorded,
+    };
+    PadPopoverRecordClose(&guard, event, CaihongMonotonicSeconds());
+    self.popoverClosedAtSec = guard.closedAtMonoSec;
+    self.popoverClosedEventNumber = guard.closedEventNumber;
+    self.popoverCloseRecorded = guard.hasPendingCloseRecord;
+}
+
+- (void)resetPopoverCloseGuard {
+    self.popoverClosedAtSec = 0.0;
+    self.popoverClosedEventNumber = 0;
+    self.popoverCloseRecorded = NO;
+}
+
+- (void)closePopoverWithEvent:(NSEvent *)event {
+    if (self.popover.isShown) {
+        [self recordPopoverCloseWithEvent:event];
+        [self.popover performClose:nil];
+    }
+}
+
+- (void)closePopoverIfShown {
+    [self closePopoverWithEvent:[NSApp currentEvent]];
+}
+
 - (void)handleWorkspaceActivatedApp:(NSNotification *)note {
     if (!self.popover.isShown || NSApp.modalWindow != nil) return;
     NSRunningApplication *app = note.userInfo[NSWorkspaceApplicationKey];
     if (app && app.processIdentifier != getpid()) {
-        [self.popover performClose:nil];
+        [self closePopoverIfShown];
     }
 }
 
 - (void)handleApplicationResignedActive:(NSNotification *)note {
     (void)note;
     if (!self.popover.isShown || self.popoverController.transitioning || NSApp.modalWindow != nil) return;
-    [self.popover performClose:nil];
+    [self closePopoverIfShown];
 }
 
 - (void)installPopoverDismissMonitors {
-    if (self.popoverGlobalClickMonitor != nil) return;
     __weak typeof(self) weakSelf = self;
-    self.popoverGlobalClickMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:
-        (NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown)
-                                                                            handler:^(NSEvent *event) {
-        (void)event;
-        __strong typeof(weakSelf) owner = weakSelf;
-        if (!owner || !owner.popover.isShown || owner.popoverController.transitioning) return;
-        if (NSApp.modalWindow != nil) return;
-        NSPoint screenPt = [NSEvent mouseLocation];
-        NSWindow *popWin = owner.popoverController.view.window;
-        if (popWin && NSPointInRect(screenPt, popWin.frame)) return;
-        NSStatusBarButton *btn = owner.statusItem.button;
-        if (btn && btn.window) {
-            NSRect btnWinRect = [btn convertRect:btn.bounds toView:nil];
-            NSRect btnScreenRect = [btn.window convertRectToScreen:btnWinRect];
-            if (NSPointInRect(screenPt, btnScreenRect)) return;
-        }
-        [owner.popover performClose:nil];
-    }];
+    if (self.popoverGlobalClickMonitor == nil) {
+        self.popoverGlobalClickMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:
+            (NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown)
+                                                                                handler:^(NSEvent *event) {
+            (void)event;
+            __strong typeof(weakSelf) owner = weakSelf;
+            if (!owner || !owner.popover.isShown || owner.popoverController.transitioning) return;
+            if (NSApp.modalWindow != nil) return;
+            NSPoint screenPt = [NSEvent mouseLocation];
+            NSWindow *popWin = owner.popoverController.view.window;
+            if (popWin && NSPointInRect(screenPt, popWin.frame)) return;
+            NSStatusBarButton *btn = owner.statusItem.button;
+            if (btn && btn.window) {
+                NSRect btnWinRect = [btn convertRect:btn.bounds toView:nil];
+                NSRect btnScreenRect = [btn.window convertRectToScreen:btnWinRect];
+                if (NSPointInRect(screenPt, btnScreenRect)) return;
+            }
+            // Global clicks happen in another app; pass nil so a stale [NSApp currentEvent]
+            // cannot poison closedEventNumber.
+            [owner closePopoverWithEvent:nil];
+        }];
+    }
+    if (self.popoverLocalKeyMonitor == nil) {
+        self.popoverLocalKeyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
+                                                                            handler:^NSEvent *(NSEvent *event) {
+            __strong typeof(weakSelf) owner = weakSelf;
+            if (owner && owner.popover.isShown && NSApp.modalWindow == nil && event.keyCode == 53) {
+                [owner closePopoverIfShown];
+                return nil;
+            }
+            return event;
+        }];
+    }
 }
 
 - (void)removePopoverDismissMonitors {
@@ -2048,14 +2181,16 @@ static void PadWriteDisableAutoUpdateCheckPref(BOOL disabled) {
         [NSEvent removeMonitor:self.popoverGlobalClickMonitor];
         self.popoverGlobalClickMonitor = nil;
     }
+    if (self.popoverLocalKeyMonitor != nil) {
+        [NSEvent removeMonitor:self.popoverLocalKeyMonitor];
+        self.popoverLocalKeyMonitor = nil;
+    }
 }
 
 - (void)handleSystemSleep:(NSNotification *)note {
     (void)note;
     self.displayAsleep = YES;
-    if (self.popover.isShown) {
-        [self.popover performClose:nil];
-    }
+    [self closePopoverIfShown];
     [self updateLiveTimer];
 }
 
@@ -2078,6 +2213,7 @@ static void PadWriteDisableAutoUpdateCheckPref(BOOL disabled) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [weakSelf.barRenderer invalidateCache];
         [weakSelf refreshStatusBarTitle];
+        [weakSelf.popoverController invalidateAppearance];
         if (weakSelf.popover.isShown) {
             [weakSelf pushSnapshotToPopover];
         }
@@ -2632,13 +2768,66 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     }
 }
 
+static void PadMergeBarSnapshotInto(CaihongTelemetrySnapshot *dst,
+                                    const CaihongTelemetrySnapshot *bar,
+                                    CaihongBarDisplayPrefs prefs) {
+    if (!dst || !bar) return;
+    if (prefs.showCpu) {
+        dst->cpuTotalPct = bar->cpuTotalPct;
+        dst->cpuUserPct = bar->cpuUserPct;
+        dst->cpuSysPct = bar->cpuSysPct;
+    }
+    if (prefs.showMemory) {
+        dst->memory = bar->memory;
+    }
+    if (prefs.showNetwork) {
+        dst->netKind = bar->netKind;
+        dst->rxBytesPerSec = bar->rxBytesPerSec;
+        dst->txBytesPerSec = bar->txBytesPerSec;
+        dst->sessionRxBytes = bar->sessionRxBytes;
+        dst->sessionTxBytes = bar->sessionTxBytes;
+        dst->totalRxPackets = bar->totalRxPackets;
+        dst->totalTxPackets = bar->totalTxPackets;
+        dst->totalNetErrors = bar->totalNetErrors;
+        memcpy(dst->primaryIfName, bar->primaryIfName, sizeof(dst->primaryIfName));
+        memcpy(dst->primaryIpv4, bar->primaryIpv4, sizeof(dst->primaryIpv4));
+        dst->wifiReady = bar->wifiReady;
+    }
+    if (prefs.showPower) {
+        dst->battery = bar->battery;
+        dst->charger = bar->charger;
+        dst->chargerEx = bar->chargerEx;
+        dst->power = bar->power;
+        dst->batteryHealthPct = bar->batteryHealthPct;
+        dst->batteryCycleCount = bar->batteryCycleCount;
+        dst->hasBatteryCurrent = bar->hasBatteryCurrent;
+        dst->battTempLevel = bar->battTempLevel;
+    }
+    if (prefs.showTemp) {
+        dst->thermal = bar->thermal;
+        dst->cpuTempLevel = bar->cpuTempLevel;
+        dst->osThermalState = bar->osThermalState;
+    }
+    memcpy(dst->cpuHistory, bar->cpuHistory, sizeof(dst->cpuHistory));
+    dst->cpuHistoryCount = bar->cpuHistoryCount;
+    memcpy(dst->rxHistory, bar->rxHistory, sizeof(dst->rxHistory));
+    dst->rxHistoryCount = bar->rxHistoryCount;
+    memcpy(dst->txHistory, bar->txHistory, sizeof(dst->txHistory));
+    dst->txHistoryCount = bar->txHistoryCount;
+}
+
 - (void)refreshStatusBarTitle {
     _barPrefs.liveBarEnabled = self.showLiveTelemetry ? true : false;
     if (self.showLiveTelemetry) {
-        [self.metricsCollector sampleBarMetricsInto:&_latestSnapshot prefs:_barPrefs];
-        if (_latestSnapshot.cpuTotalPct >= 0) {
-            self.lastCpuPercent = _latestSnapshot.cpuTotalPct;
+        CaihongTelemetrySnapshot barSnap;
+        memset(&barSnap, 0, sizeof(barSnap));
+        [self.metricsCollector sampleBarMetricsInto:&barSnap prefs:_barPrefs];
+        PadMergeBarSnapshotInto(&_latestSnapshot, &barSnap, _barPrefs);
+        if (barSnap.cpuTotalPct >= 0) {
+            self.lastCpuPercent = barSnap.cpuTotalPct;
         }
+        [self renderStatusBarWidgetFromSnapshot:&barSnap];
+        return;
     }
     [self renderStatusBarWidgetFromSnapshot:&_latestSnapshot];
 }
@@ -2656,18 +2845,24 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.telemetryQueue, ^{
         @autoreleasepool {
-            CaihongTelemetrySnapshot snap;
-            memset(&snap, 0, sizeof(snap));
-            [collector sampleBarMetricsInto:&snap prefs:prefsCopy];
+            CaihongTelemetrySnapshot barSnap;
+            memset(&barSnap, 0, sizeof(barSnap));
+            [collector sampleBarMetricsInto:&barSnap prefs:prefsCopy];
             dispatch_async(dispatch_get_main_queue(), ^{
                 __strong typeof(weakSelf) owner = weakSelf;
                 if (!owner) return;
                 owner.telemetryInFlight = NO;
-                owner->_latestSnapshot = snap;
-                if (snap.cpuTotalPct >= 0) {
-                    owner.lastCpuPercent = snap.cpuTotalPct;
+                PadMergeBarSnapshotInto(&owner->_latestSnapshot, &barSnap, prefsCopy);
+                if (barSnap.cpuTotalPct >= 0) {
+                    owner.lastCpuPercent = barSnap.cpuTotalPct;
                 }
-                [owner renderStatusBarWidgetFromSnapshot:&owner->_latestSnapshot];
+                [owner renderStatusBarWidgetFromSnapshot:&barSnap];
+                if (owner.telemetryPendingRefresh) {
+                    owner.telemetryPendingRefresh = NO;
+                    if (owner.popover.isShown) {
+                        [owner refreshPopoverAndBarAsync];
+                    }
+                }
             });
         }
     });
@@ -2760,8 +2955,12 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
 
 - (void)refreshPopoverAndBarAsync {
     /* 滚动期间或每 2 秒轮询不再重复拉起 boot-switch 子进程；仅在打开面板、手动刷新或切换启动项后查询。 */
-    if (self.telemetryInFlight || !self.telemetryQueue) return;
+    if (self.telemetryInFlight || !self.telemetryQueue) {
+        if (self.telemetryInFlight) self.telemetryPendingRefresh = YES;
+        return;
+    }
     self.telemetryInFlight = YES;
+    self.telemetryPendingRefresh = NO;
     BOOL includeExpanded = self.expandDetails;
     int cachedW = _latestSnapshot.screenWidthPx;
     int cachedH = _latestSnapshot.screenHeightPx;
@@ -2799,6 +2998,12 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
                     [owner renderStatusBarWidgetFromSnapshot:&owner->_latestSnapshot];
                     if (owner.popover.isShown) {
                         [owner pushSnapshotToPopover];
+                    }
+                }
+                if (owner.telemetryPendingRefresh) {
+                    owner.telemetryPendingRefresh = NO;
+                    if (owner.popover.isShown) {
+                        [owner refreshPopoverAndBarAsync];
                     }
                 }
             });
@@ -2962,6 +3167,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
 - (void)openPopoverInCustomizeMode:(BOOL)customize {
     NSStatusBarButton *btn = self.statusItem.button;
     if (!btn) return;
+    PadInvalidateExternalPrefsSyncCache();
     [self beginPopoverInteractiveActivity];
     self.initialPanelPrimed = YES;
     self.popoverController.transitioning = NO;
@@ -2972,6 +3178,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
         [NSApp activateIgnoringOtherApps:YES];
         self.popoverController.transitioning = YES;
         [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
+        self.popoverController.transitioning = NO;
         [self installPopoverDismissMonitors];
     }
     if (!self.powerdInitialSyncDone) {
@@ -2987,8 +3194,23 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
 - (void)handleStatusBarClick:(id)sender {
     (void)sender;
     if (self.popover.isShown) {
-        [self.popover performClose:nil];
+        [self closePopoverIfShown];
     } else {
+        /* 保留 Transient + animates=NO + MouseDown 瞬开：
+         * 二次按下状态栏图标时 AppKit 先同步关闭 popover 再派发同一点击事件到 action，
+         * 命中同一 eventNumber 或非鼠标关闭后的 200 ms 单调时钟防抖窗口则吞掉；
+         * 独立的新点击 eventNumber 不受误伤。 */
+        PadPopoverCloseGuard guard = {
+            .closedAtMonoSec = self.popoverClosedAtSec,
+            .closedEventNumber = self.popoverClosedEventNumber,
+            .hasPendingCloseRecord = self.popoverCloseRecorded,
+        };
+        const BOOL suppress = PadPopoverShouldSuppressReopen(
+            &guard, [NSApp currentEvent], CaihongMonotonicSeconds(), 0.20);
+        self.popoverClosedAtSec = guard.closedAtMonoSec;
+        self.popoverClosedEventNumber = guard.closedEventNumber;
+        self.popoverCloseRecorded = guard.hasPendingCloseRecord;
+        if (suppress) return;
         [self openPopoverInCustomizeMode:NO];
     }
 }
@@ -2996,6 +3218,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
 - (void)popoverDidShow:(NSNotification *)notification {
     (void)notification;
     self.popoverController.transitioning = NO;
+    [self resetPopoverCloseGuard];
     [self.popoverController resetTransientLayoutStateAndRebuild:NO];
     [self installPopoverDismissMonitors];
     [self updateLiveTimer];
@@ -3004,11 +3227,14 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
 - (void)popoverWillClose:(NSNotification *)notification {
     (void)notification;
     self.popoverController.transitioning = YES;
+    [self recordPopoverCloseFromCurrentEvent];
+    [self removePopoverDismissMonitors];
 }
 
 - (void)popoverDidClose:(NSNotification *)notification {
     self.popoverController.transitioning = NO;
     (void)notification;
+    [self recordPopoverCloseFromCurrentEvent];
     [self removePopoverDismissMonitors];
     self.pendingStatusBarRenderAfterScroll = NO;
     [self endPopoverInteractiveActivity];
@@ -3145,7 +3371,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
         [self refreshPopoverAndBarAsync];
     } else {
         [self refreshBootStatus];
-        [self refreshStatusBarTitle];
+        [self refreshStatusBarTitleAsync];
     }
 }
 
@@ -3798,7 +4024,10 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
                 if (finished.terminationStatus != 0) {
                     [self presentControlError:PadL(@"键盘服务未能切换显示状态。", @"Keyboard service failed to toggle visibility.")];
                 }
-                if (self.popover.isShown) [self refreshPopoverAndBar];
+                if (self.popover.isShown) {
+                    [self pushSnapshotToPopover];
+                    [self refreshPopoverAndBarAsync];
+                }
             });
         };
         NSError *err = nil;
@@ -3982,9 +4211,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
 
 - (void)actionShowUpdateWindow:(id)sender {
     (void)sender;
-    if (self.popover.isShown) {
-        [self.popover performClose:nil];
-    }
+    [self closePopoverIfShown];
     [self ensureUpdateWindowController];
     if (!self.otaSnapshot) {
         self.otaSnapshot = [[CaihongOtaSnapshot alloc] init];
@@ -4400,9 +4627,7 @@ static void PadEnsureTrackpadTapToClickEnabled(void) {
     initSnap.message = PadL(@"正在准备本机更新环境…", @"Preparing update runtime…");
     self.otaSnapshot = initSnap;
 
-    if (self.popover.isShown) {
-        [self.popover performClose:nil];
-    }
+    [self closePopoverIfShown];
     [self ensureUpdateWindowController];
     [self.updateWindowController applySnapshot:initSnap currentVersion:PadCurrentProjectVersion()];
     [self.updateWindowController showAndFocus];
@@ -5007,7 +5232,11 @@ static int PadCompareUpdateVersions(NSString *currentVer, NSString *remoteTag) {
 
 #pragma mark - CaihongStatusPopoverDelegate
 
-- (void)popoverRequestRefreshNow { [self refreshPopoverAndBar]; }
+- (void)popoverRequestRefreshNow {
+    [self refreshBootStatus];
+    [self pushSnapshotToPopover];
+    [self refreshPopoverAndBarAsync];
+}
 - (void)popoverToggleKeepAwake { [self actionToggleKeepAwake:nil]; }
 - (void)popoverToggleAutoRotate { [self actionToggleAutoRotate:nil]; }
 - (void)popoverSetRotateModeAuto:(BOOL)autoRotate degrees:(int)degrees {
@@ -5273,6 +5502,7 @@ static int PadCompareUpdateVersions(NSString *currentVer, NSString *remoteTag) {
 
     [self.barRenderer invalidateCache];
     [self updateLiveTimer];
+    [self renderStatusBarWidgetFromSnapshot:&_latestSnapshot];
     [self pushSnapshotToPopover];
     [self refreshPopoverAndBarAsync];
 }

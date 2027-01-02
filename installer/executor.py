@@ -12,6 +12,7 @@ from typing import Protocol
 
 from tools import boot_hook
 from . import baseline, boot_guard, boot_slot
+from .esp_publish import PreWriteValidationError, clear_guard
 from .baseline import evaluate_baseline_and_downgrade, inspect_stock_package, normalize_slot, parse_boot_header
 from .host import HostTransport, prepare_esp
 from .layout import (
@@ -976,13 +977,7 @@ def _update(tx):
     guard = work / "guard.img"
 
     def prepare_guard():
-        data = bytearray(before_guard.read_bytes())
-        state = boot_guard.load(data)
-        fresh = boot_guard.clear(state)
-        if fresh != state:
-            offset = fresh.slot * boot_guard.SLOT_BYTES
-            data[offset:offset + boot_guard.RECORD_BYTES] = boot_guard.encode(fresh)
-        atomic_write(guard, data)
+        atomic_write(guard, clear_guard(before_guard.read_bytes()))
 
     cleared = tx.stage("prepare_guard", guard, prepare_guard)
     changes = [("write_boot_esp", "unixnu-boot", previous, saved, esp, digest),
@@ -1034,6 +1029,18 @@ def _verify_interrupted_write(t, part, old, new, actual, *, writing, restoring):
 def _commit_update(tx, changes):
     """One undo set for both RAM and host upgrades, including partial writes."""
     t, state = tx.t, tx.state
+
+    def write_change(part, old, saved, new, wanted, *, reverse=False):
+        path, digest = (old, saved) if reverse else (new, wanted)
+        safe = getattr(t, "write_existing_partition", None)
+        if part not in ("unixnu-boot", "macos_nvram") or not callable(safe):
+            return _write(t, part, path, digest)
+        size = t.partition_size(part)
+        if not (size == old.stat().st_size == new.stat().st_size and
+                file_sha256(old) == saved and file_sha256(new) == wanted):
+            raise PreWriteValidationError(f"{part} 提交前原件或目标已变化")
+        safe(part, old, new, reverse=reverse)
+        _need(t.digest(part, size) == digest, f"{part} 提交后回读摘要不符")
 
     def check_target():
         live = t.query()
@@ -1111,7 +1118,14 @@ def _commit_update(tx, changes):
             state.save(tx.work)
             undo.append((step, part, old, saved, new, wanted))
             writing = step
-            tx.step(step, lambda: _write(t, part, new, wanted))
+            try:
+                tx.step(step, lambda: write_change(part, old, saved, new, wanted))
+            except BaseException as step_err:
+                if isinstance(step_err, PreWriteValidationError):
+                    # Rejected before mutating any sector: never roll back this untouched step.
+                    undo.pop()
+                    writing = None
+                raise
             writing = None
         details.pop("writing_update", None)
         if slot_boot_partition(tx.slot) in sources:
@@ -1163,7 +1177,7 @@ def _commit_update(tx, changes):
                     with suppress(OSError):
                         state.save(tx.work)
                     restoring = True
-                    _write(t, part, old, saved)
+                    write_change(part, old, saved, new, wanted, reverse=True)
                 residue.pop(part, None)
                 if step in done:
                     done.remove(step)

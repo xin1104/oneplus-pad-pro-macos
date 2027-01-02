@@ -63,8 +63,14 @@ static const CGFloat kCaihongMenuBarHeightPt = 22.0;
     return [img imageWithSymbolConfiguration:cfg] ?: img;
 }
 
-- (void)drawTintedSymbol:(NSImage *)sym inRect:(NSRect)rect color:(NSColor *)color {
-    if (!sym || rect.size.width <= 0.0 || rect.size.height <= 0.0) return;
+- (void)drawTintedSymbolNamed:(NSString *)name
+                    pointSize:(CGFloat)ptSize
+                       weight:(NSFontWeight)weight
+                       inRect:(NSRect)rect
+                        color:(NSColor *)color
+                        scale:(CGFloat)scale {
+    if (!name.length || !color || rect.size.width <= 0.0 || rect.size.height <= 0.0) return;
+    if (scale < 1.0) scale = 2.0;
     NSColor *resolved = [color colorUsingColorSpace:[NSColorSpace sRGBColorSpace]] ?: color;
     CGFloat r = 0.0, g = 0.0, b = 0.0, a = 1.0;
     BOOL canCache = NO;
@@ -72,26 +78,62 @@ static const CGFloat kCaihongMenuBarHeightPt = 22.0;
         [resolved getRed:&r green:&g blue:&b alpha:&a];
         canCache = YES;
     }
+    NSAppearance *eff = [NSAppearance currentDrawingAppearance];
     NSString *key = canCache
-        ? [NSString stringWithFormat:@"%p|%.1fx%.1f|%.3f,%.3f,%.3f,%.3f|%@",
-           (__bridge const void *)sym, sym.size.width, sym.size.height, r, g, b, a,
-           [NSAppearance currentDrawingAppearance].name ?: @""]
+        ? [NSString stringWithFormat:@"%@|%.1f|%.2f|%.3f,%.3f,%.3f,%.3f|%.1f|%@",
+           name, (double)ptSize, (double)weight, (double)r, (double)g, (double)b, (double)a,
+           (double)scale, eff.name ?: @""]
         : nil;
     NSImage *tinted = key ? [_tintedSymbolCache objectForKey:key] : nil;
     if (!tinted) {
+        NSImage *sym = [self symbolNamed:name pointSize:ptSize weight:weight];
+        if (!sym) return;
         NSSize symSize = sym.size;
-        tinted = [NSImage imageWithSize:symSize flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+        if (symSize.width <= 0.0 || symSize.height <= 0.0) return;
+        NSInteger pixW = (NSInteger)ceil(symSize.width * scale);
+        NSInteger pixH = (NSInteger)ceil(symSize.height * scale);
+        if (pixW < 2) pixW = 2;
+        if (pixH < 2) pixH = 2;
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL
+                          pixelsWide:pixW
+                          pixelsHigh:pixH
+                       bitsPerSample:8
+                     samplesPerPixel:4
+                            hasAlpha:YES
+                            isPlanar:NO
+                      colorSpaceName:NSCalibratedRGBColorSpace
+                        bitmapFormat:0
+                         bytesPerRow:0
+                        bitsPerPixel:0];
+        if (rep) {
+            rep.size = symSize;
+            [NSGraphicsContext saveGraphicsState];
+            NSGraphicsContext *bctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+            [NSGraphicsContext setCurrentContext:bctx];
+            bctx.imageInterpolation = NSImageInterpolationHigh;
+            NSRect dstRect = NSMakeRect(0.0, 0.0, symSize.width, symSize.height);
             [sym drawInRect:dstRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
             [resolved set];
             NSRectFillUsingOperation(dstRect, NSCompositingOperationSourceAtop);
-            return YES;
-        }];
-        tinted.template = NO;
+            [NSGraphicsContext restoreGraphicsState];
+            tinted = [[NSImage alloc] initWithSize:symSize];
+            [tinted addRepresentation:rep];
+            tinted.template = NO;
+        } else {
+            tinted = sym;
+        }
         if (key && tinted) {
             [_tintedSymbolCache setObject:tinted forKey:key];
         }
     }
-    [tinted drawInRect:rect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+    NSSize ss = tinted.size;
+    CGFloat sw = fmin(ss.width, rect.size.width);
+    CGFloat sh = fmin(ss.height, rect.size.height);
+    NSRect drawRect = NSMakeRect(rect.origin.x + (rect.size.width - sw) * 0.5,
+                                 rect.origin.y + (rect.size.height - sh) * 0.5,
+                                 sw, sh);
+    [tinted drawInRect:drawRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
 }
 
 - (void)drawCompactPadGlyphInRect:(NSRect)rect color:(NSColor *)color hasUpdate:(BOOL)hasUpdate {
@@ -173,7 +215,10 @@ static const CGFloat kCaihongMenuBarHeightPt = 22.0;
         [sig appendFormat:@"P=%@,%d,%d,%d|", pw, snap->battery.is_charging ? 1 : 0, fast ? 1 : 0, svooc ? 1 : 0];
     }
     if (prefs.showTemp && snap->thermal.has_cpu) {
-        [sig appendFormat:@"T=%d,%d|", snap->thermal.cpu_deci_c / 10, (int)snap->cpuTempLevel];
+        const int roundedC = snap->thermal.cpu_deci_c >= 0
+            ? (snap->thermal.cpu_deci_c + 5) / 10
+            : (snap->thermal.cpu_deci_c - 5) / 10;
+        [sig appendFormat:@"T=%d,%d|", roundedC, (int)snap->cpuTempLevel];
     }
     if (prefs.showCpu && snap->cpuTotalPct >= 0) {
         [sig appendFormat:@"C=%d|", snap->cpuTotalPct];
@@ -235,7 +280,10 @@ static const CGFloat kCaihongMenuBarHeightPt = 22.0;
             }
         }
         if (prefs.showTemp && snap->thermal.has_cpu) {
-            NSString *tStr = [NSString stringWithFormat:@"%d°", (snap->thermal.cpu_deci_c + 5) / 10];
+            const int roundedC = snap->thermal.cpu_deci_c >= 0
+                ? (snap->thermal.cpu_deci_c + 5) / 10
+                : (snap->thermal.cpu_deci_c - 5) / 10;
+            NSString *tStr = [NSString stringWithFormat:@"%d°", roundedC];
             NSString *tint = (snap->cpuTempLevel >= PAD_TEMP_LEVEL_HOT) ? @"hot"
                 : (snap->cpuTempLevel == PAD_TEMP_LEVEL_WARM ? @"warm" : @"normal");
             [segments addObject:@{
@@ -385,16 +433,13 @@ static const CGFloat kCaihongMenuBarHeightPt = 22.0;
                     txtColor = hotColor;
                 }
 
-                NSImage *sym = [self symbolNamed:seg[@"symbol"] pointSize:11.0 weight:NSFontWeightSemibold];
-                if (sym) {
-                    NSSize ss = sym.size;
-                    CGFloat sw = fmin(ss.width, 13.0);
-                    CGFloat sh = fmin(ss.height, 13.0);
-                    NSRect sRect = NSMakeRect(x + (13.0 - sw) * 0.5,
-                                              (kCaihongMenuBarHeightPt - sh) * 0.5,
-                                              sw, sh);
-                    [self drawTintedSymbol:sym inRect:sRect color:symColor];
-                }
+                NSRect sRect = NSMakeRect(x, (kCaihongMenuBarHeightPt - 13.0) * 0.5, 13.0, 13.0);
+                [self drawTintedSymbolNamed:seg[@"symbol"]
+                                  pointSize:11.0
+                                     weight:NSFontWeightSemibold
+                                     inRect:sRect
+                                      color:symColor
+                                      scale:scale];
                 NSDictionary *attrs = @{
                     NSFontAttributeName: mainFont,
                     NSForegroundColorAttributeName: txtColor

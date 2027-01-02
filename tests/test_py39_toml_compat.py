@@ -86,11 +86,14 @@ class PythonCompatibilityTests(unittest.TestCase):
     def test_bundled_syntax_and_entry_point(self):
         self.assertIn("_toml", build_installer_img.RUNTIME["installer"])
         self.assertIn("_zstd", build_installer_img.RUNTIME["installer"])
+        self.assertIn("macho_signature", build_installer_img.RUNTIME["toolchain"])
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "pad-update"
             build_pad_companion.build_self_contained_pad_update(binary)
             with zipfile.ZipFile(binary) as archive:
                 self.assertIn("installer/_toml.py", archive.namelist())
+                self.assertIn("toolchain/__init__.py", archive.namelist())
+                self.assertIn("toolchain/macho_signature.py", archive.namelist())
                 self.assertEqual(archive.read("installer/_zstd.py"),
                                  (ROOT / "installer/_zstd.py").read_bytes().replace(b"\r\n", b"\n"))
                 for name in archive.namelist():
@@ -111,3 +114,52 @@ class PythonCompatibilityTests(unittest.TestCase):
             self.assertIn("PROGRESS_DETAIL phase=release", result.stdout)
             self.assertIn("PROGRESS_DETAIL phase=failed", result.stdout)
             self.assertNotIn("Traceback", result.stderr)
+
+            # Verify zipapp imports Mach-O signing dependents cleanly under both current Python
+            # and macOS system /usr/bin/python3 (Python 3.9 zipimport requires toolchain/__init__.py).
+            zip_import_check = (
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "import scripts.build_pad_boot_switch, scripts.build_pad_baa_compat; "
+                "assert hasattr(scripts.build_pad_boot_switch, 'resign_macho_adhoc')"
+            )
+            dir_import_check = (
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "import scripts.build_pad_boot_switch, scripts.build_pad_baa_compat, scripts.stage_pad_dualmode; "
+                "assert hasattr(scripts.build_pad_boot_switch, 'resign_macho_adhoc')"
+            )
+            extracted_zip = Path(tmp) / "pad_update_extracted"
+            with zipfile.ZipFile(binary) as archive:
+                archive.extractall(extracted_zip)
+            interpreters = [sys.executable]
+            if Path("/usr/bin/python3").is_file() and Path("/usr/bin/python3").resolve() != Path(sys.executable).resolve():
+                interpreters.append("/usr/bin/python3")
+            for interp in interpreters:
+                res = subprocess.run(
+                    [interp, "-I", "-B", "-c", zip_import_check, str(binary)],
+                    cwd=tmp, capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"{interp} zipapp import failed: {res.stderr}")
+                res = subprocess.run(
+                    [interp, "-I", "-B", "-c", dir_import_check, str(extracted_zip)],
+                    cwd=tmp, capture_output=True, text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"{interp} extracted zipapp import failed: {res.stderr}")
+
+            # Verify an isolated installer.img RUNTIME tree imports all boot/signing runtime modules.
+            runtime_root = Path(tmp) / "opt_caihong"
+            for extra in ("VERSION", "board.toml", "pins/upstream-sources.lock.toml"):
+                dest = runtime_root / extra
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes((ROOT / extra).read_bytes())
+            for folder, modules in build_installer_img.RUNTIME.items():
+                for mod in modules:
+                    rel = Path(folder) / f"{mod}.py"
+                    dest = runtime_root / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes((ROOT / rel).read_bytes())
+            res = subprocess.run(
+                [sys.executable, "-I", "-B", "-c",
+                 dir_import_check + "; import installer.tablet_setup", str(runtime_root)],
+                cwd=tmp, capture_output=True, text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"isolated RUNTIME import failed: {res.stderr}")
