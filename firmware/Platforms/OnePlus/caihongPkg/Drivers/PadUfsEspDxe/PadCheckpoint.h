@@ -3,7 +3,6 @@
 #include <Uefi.h>
 #include <Library/DebugLib.h>
 #include <Library/PrintLib.h>
-#include <Library/TimerLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 
 struct mailbox {
@@ -12,12 +11,15 @@ struct mailbox {
 
 static inline UINT64 pad_counter(VOID)
 {
-  return GetPerformanceCounter();
+  UINT64 Val;
+  __asm__ volatile ("mrs %0, cntpct_el0" : "=r" (Val));
+  return Val;
 }
 
 static inline UINT64 pad_frequency(VOID)
 {
-  UINT64 Freq = GetPerformanceCounterProperties(NULL, NULL);
+  UINT64 Freq;
+  __asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (Freq));
   return Freq ? Freq : 19200000ULL;
 }
 
@@ -25,23 +27,23 @@ static inline VOID checkpoint(struct mailbox *Box, CONST CHAR8 *Text)
 {
   CHAR16 Wide[160];
   UINTN  Index = 0;
+  UINTN  Out = 0;
   (VOID)Box;
   if (!Text) {
     return;
   }
   DEBUG((DEBUG_INFO, "[PadUfsEsp] %a", Text));
   if (gST != NULL && gST->ConOut != NULL) {
-    while (Text[Index] != '\0' && Index < 158) {
+    while (Text[Index] != '\0' && Out < 157) {
       if (Text[Index] == '\n') {
-        Wide[Index++] = L'\r';
-        if (Index >= 158) break;
-        Wide[Index++] = L'\n';
+        Wide[Out++] = L'\r';
+        Wide[Out++] = L'\n';
       } else {
-        Wide[Index] = (CHAR16)Text[Index];
-        ++Index;
+        Wide[Out++] = (CHAR16)Text[Index];
       }
+      ++Index;
     }
-    Wide[Index] = L'\0';
+    Wide[Out] = L'\0';
     gST->ConOut->OutputString(gST->ConOut, Wide);
   }
 }

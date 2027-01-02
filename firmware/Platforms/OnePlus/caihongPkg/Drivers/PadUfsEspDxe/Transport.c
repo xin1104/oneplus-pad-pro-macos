@@ -9,8 +9,8 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 
-extern const CHAR8 *UfsAttachStream(UINT64 *Tables, UINT64 Dma, unsigned Pages);
-extern const CHAR8 *UfsReleaseContext(VOID);
+extern CONST CHAR8 *UfsAttachStream(UINT64 *Tables, UINT64 Dma, UINT32 Pages);
+extern CONST CHAR8 *UfsReleaseContext(VOID);
 
 static UINT8  *mTrl, *mCommand, *mData;
 static UINT32  mBlockBytes;
@@ -245,7 +245,7 @@ EFI_STATUS UfsStart(struct mailbox *Box, UINT64 *Last, UINT32 *BlockBytes)
     mData = mCommand + EFI_PAGE_SIZE;
 
     Stage(Box, "UFS SMMU");
-    const CHAR8 *error = UfsAttachStream(tables, (UINTN)mTrl, (unsigned)pages);
+    const CHAR8 *error = UfsAttachStream(tables, (UINTN)mTrl, (UINT32)pages);
     if (error) {
         Stage(Box, error);
         return EFI_DEVICE_ERROR;
@@ -331,4 +331,60 @@ EFI_STATUS UfsStop(struct mailbox *Box)
     }
     mClaimed = FALSE;
     return EFI_SUCCESS;
+}
+
+static EFI_STATUS ScsiReadLun(UINT8 Lun, UFS_READ_COMMAND Command, UINT32 Lba, UINT16 Blocks, UINT32 Bytes)
+{
+    UINT32 transferred;
+    EFI_STATUS status = EFI_DEVICE_ERROR;
+    if (!mClaimed || Lun > 7) {
+        return EFI_NOT_READY;
+    }
+    for (UINTN attempt = 0; attempt < 5; ++attempt) {
+        status = UfsBuildReadCommand(mTrl, 32, mCommand, UFS_UCD_BYTES,
+            COMMAND_IOVA, DATA_IOVA, Bytes, 0, Lun, Command, Lba, Blocks);
+        if (EFI_ERROR(status)) {
+            return status;
+        }
+        status = Submit(Bytes);
+        if (EFI_ERROR(status)) {
+            return status;
+        }
+        status = UfsCheckReadResponse(mTrl, mCommand, 0, Bytes, &transferred);
+        if (!EFI_ERROR(status)) {
+            return (transferred == Bytes) ? EFI_SUCCESS : EFI_BAD_BUFFER_SIZE;
+        }
+        if (!UfsReadRetryable(mTrl, mCommand, 0, Lun, Bytes)) {
+            break;
+        }
+        gBS->Stall(20000);
+    }
+    return status;
+}
+
+EFI_STATUS UfsReadCapacityLun(UINT8 Lun, UINT64 *Last, UINT32 *BlockBytes)
+{
+    EFI_STATUS status;
+    if (!Last || !BlockBytes || !mClaimed) {
+        return EFI_NOT_READY;
+    }
+    status = ScsiReadLun(Lun, UfsReadCapacity16, 0, 0, 32);
+    if (!EFI_ERROR(status)) {
+        status = UfsParseCapacity(mData, 32, Last, BlockBytes);
+    }
+    return status;
+}
+
+EFI_STATUS UfsReadLun(UINT8 Lun, UINT32 BlockBytes, UINT32 Lba, UINT16 Blocks, VOID *Buffer)
+{
+    UINT32 bytes = Blocks * BlockBytes;
+    EFI_STATUS status;
+    if (!mClaimed || !Blocks || !Buffer || !BlockBytes || bytes > UFS_DATA_BYTES) {
+        return EFI_BAD_BUFFER_SIZE;
+    }
+    status = ScsiReadLun(Lun, UfsReadLba10, Lba, Blocks, bytes);
+    if (!EFI_ERROR(status)) {
+        CopyMem(Buffer, mData, bytes);
+    }
+    return status;
 }

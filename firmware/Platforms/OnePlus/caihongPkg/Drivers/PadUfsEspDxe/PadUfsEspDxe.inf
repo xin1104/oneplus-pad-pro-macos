@@ -9,9 +9,11 @@
 
 [Sources]
   PadUfsEspDxe.c
+  CompatLuns.c
+  CompatLuns.h
   EspVolume.c
   Transport.c
-  Stream.cpp
+  Stream.c
   UfsGpt.c
   UfsDmaLayout.c
 
@@ -28,9 +30,11 @@
   IoLib
   MemoryAllocationLib
   PrintLib
-  TimerLib
   UefiBootServicesTableLib
   UefiDriverEntryPoint
+
+[Guids]
+  gEfiEventReadyToBootGuid
 
 [Protocols]
   gEfiBlockIoProtocolGuid
