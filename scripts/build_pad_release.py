@@ -45,10 +45,10 @@ def _copy(source, target):
     shutil.copy(source, target)
 
 
-def _audit_adt(boot):
+def _audit_adt(boot, *, require_outside_kept=True):
     data = (boot / "kernel.macho.adt").read_bytes()
     offsets = json.loads((boot / "identity-offsets.json").read_bytes())
-    prebuilt.audit_adt_template(data, offsets)
+    prebuilt.audit_adt_template(data, offsets, require_outside_kept=require_outside_kept)
 
 
 def _stage_boot(boot, stage0, uefi, adt, identity_offsets, unixnu_toml, root_policies, *, version=None):
@@ -56,20 +56,24 @@ def _stage_boot(boot, stage0, uefi, adt, identity_offsets, unixnu_toml, root_pol
                          (identity_offsets, "identity-offsets.json"), (unixnu_toml, "unixnu.toml"),
                          (root_policies, "root-policies.bin")):
         _copy(source, boot / name)
-    _audit_adt(boot)
+    _audit_adt(boot, require_outside_kept=False)
     adt_path = boot / "kernel.macho.adt"
     adt_buf = bytearray(adt_path.read_bytes())
     adt_changed = bool(pad_adt_identity.clear_display_notch_properties(adt_buf))
-    if version:
-        pad_adt_identity.add_board_project_version(adt_buf, version=version)
+    if pad_adt_identity.add_board_outside_kept(adt_buf):
         adt_changed = True
+    if version:
+        prev_ver = pad_adt_identity.read_board_project_version(adt_buf)
+        new_ver = pad_adt_identity.add_board_project_version(adt_buf, version=version)
+        if prev_ver != new_ver:
+            adt_changed = True
     if adt_changed:
         new_offsets = pad_adt_identity.recompute_identity_offsets(adt_buf)
         adt_path.write_bytes(bytes(adt_buf))
         (boot / "identity-offsets.json").write_text(
             json.dumps(new_offsets, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
-        _audit_adt(boot)
+    _audit_adt(boot, require_outside_kept=True)
     prebuilt.audit_boot_config((boot / "unixnu.toml").read_bytes().decode("utf-8"))
     for table in Path(root_policies).parent.glob("*.vroot"):
         _copy(table, boot / table.name)

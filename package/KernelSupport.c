@@ -26,7 +26,9 @@ char PE_builtin_boot_args[] =
 #include <sys/proc_private.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <pexpert/device_tree.h>
 #include "PadClockOffset.h"
+#include "PadMemoryReclaim.h"
 extern boolean_t IOCurrentTaskHasEntitlement(const char *entitlement);
 #endif
 
@@ -78,6 +80,9 @@ extern size_t opd2404_camera_report(char *, size_t) __attribute__((weak_import))
 extern int opd2404_camera_capture_test(int) __attribute__((weak_import));
 extern const void *opd2404_camera_snapshot_buf(size_t *) __attribute__((weak_import));
 extern int opd2404_camera_snapshot_copy(void *, size_t, size_t *) __attribute__((weak_import));
+extern int opd2404_entry_fdt_copy(void *, size_t, size_t *, uint64_t *) __attribute__((weak_import));
+extern uint32_t ml_outside_memory_pages __attribute__((weak_import));
+extern uint32_t ml_outside_memory_refused __attribute__((weak_import));
 extern unsigned opd2404_usb_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_usb_get_role(void) __attribute__((weak_import));
 extern int opd2404_usb_set_role(int) __attribute__((weak_import));
@@ -161,6 +166,10 @@ extern unsigned opd2404_pmic_report(char *, size_t) __attribute__((weak_import))
 extern int opd2404_fastchg_get_enable(void) __attribute__((weak_import));
 extern uint64_t opd2404_cpu_id_regs[8][12] __attribute__((weak_import));
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern vm_offset_t io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);
+extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+extern bool ml_memory_probe(vm_offset_t va);
+extern bool arm_vm_outside_range(unsigned int index, uint64_t *base, uint64_t *end);
 extern int opd2404_fastchg_set_enable(int) __attribute__((weak_import));
 extern int opd2404_gpu_fault_reset(int) __attribute__((weak_import));
 extern volatile int opd2404_ufs_zerocopy_enable __attribute__((weak_import));
@@ -753,6 +762,359 @@ pad_camera_frame SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_camera_frame, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_camera_frame, "S", "OPD2404 last captured 1280x720 YUY2 camera frame (root only)");
+
+/* OPD2404 受控低址内存回收（由 ml_adopt_outside_memory 在 EARLY_BOOT 调用） */
+#define OPD2404_ABL_ENTRY_FDT_PA     0xB6A1B000ULL
+#define OPD2404_ABL_ENTRY_FDT_LIMIT  0xB7000000ULL /* 严禁触及 PadAudio 0xB7000000 */
+#define OPD2404_VM_WIMG_WCOMB        0x6U          /* VM_MEM_NOT_CACHEABLE | VM_MEM_COHERENT */
+#define OPD2404_VM_PROT_READ         0x1
+
+static PadReclaimScratch g_opd2404_reclaim_scratch;
+static PadReclaimResult  g_opd2404_reclaim_result;
+static uint32_t          g_opd2404_reclaim_adopted = 0;
+static uint32_t          g_opd2404_reclaim_refused = 0;
+static uint32_t          g_opd2404_reclaim_rw_err = 0;
+static bool              g_opd2404_reclaim_rw_on = false;
+static uint32_t          g_opd2404_reclaim_reg_adopted[PAD_RECLAIM_REGION_COUNT];
+static uint32_t          g_opd2404_reclaim_reg_refused[PAD_RECLAIM_REGION_COUNT];
+static uint32_t          g_opd2404_reclaim_reg_rw_err[PAD_RECLAIM_REGION_COUNT];
+static uint64_t          g_opd2404_reclaim_fdt_pa = 0;
+static uint32_t          g_opd2404_reclaim_fdt_bytes = 0;
+
+static int
+pad_early_psci_restart(unsigned int type)
+{
+    switch (type) {
+    case kPERestartCPU:
+    case kPEPanicRestartCPU:
+    case kPEPanicRestartCPUNoCallouts:
+        return (int)pad_psci_system_reset();
+    case kPEHaltCPU:
+        return (int)pad_psci_system_off();
+    default:
+        return -1;
+    }
+}
+
+uint32_t opd2404_reclaim_collect_ranges(uint64_t span_low, uint64_t span_high,
+                                        uint64_t *bases, uint64_t *ends,
+                                        uint8_t *regions, uint32_t max_ranges,
+                                        bool *rw_check_out);
+void opd2404_reclaim_record_region(uint8_t region, uint32_t adopted_pages,
+                                   uint32_t refused_pages, uint32_t rw_err_pages);
+void opd2404_reclaim_record_adopted(uint32_t pages, uint32_t refused_pages,
+                                    uint32_t rw_err_pages);
+
+void
+opd2404_reclaim_record_region(uint8_t region, uint32_t adopted_pages,
+                              uint32_t refused_pages, uint32_t rw_err_pages)
+{
+    if (region < PAD_RECLAIM_REGION_COUNT) {
+        g_opd2404_reclaim_reg_adopted[region] += adopted_pages;
+        g_opd2404_reclaim_reg_refused[region] += refused_pages;
+        g_opd2404_reclaim_reg_rw_err[region] += rw_err_pages;
+    }
+}
+
+void
+opd2404_reclaim_record_adopted(uint32_t pages, uint32_t refused_pages,
+                               uint32_t rw_err_pages)
+{
+    g_opd2404_reclaim_adopted = pages;
+    g_opd2404_reclaim_refused = refused_pages;
+    g_opd2404_reclaim_rw_err = rw_err_pages;
+}
+
+uint32_t
+opd2404_reclaim_collect_ranges(uint64_t span_low, uint64_t span_high,
+                               uint64_t *bases, uint64_t *ends,
+                               uint8_t *regions, uint32_t max_ranges,
+                               bool *rw_check_out)
+{
+    pad_reclaim_zero(&g_opd2404_reclaim_result, sizeof(g_opd2404_reclaim_result));
+    pad_reclaim_zero(g_opd2404_reclaim_reg_adopted, sizeof(g_opd2404_reclaim_reg_adopted));
+    pad_reclaim_zero(g_opd2404_reclaim_reg_refused, sizeof(g_opd2404_reclaim_reg_refused));
+    pad_reclaim_zero(g_opd2404_reclaim_reg_rw_err, sizeof(g_opd2404_reclaim_reg_rw_err));
+    g_opd2404_reclaim_adopted = 0;
+    g_opd2404_reclaim_refused = 0;
+    g_opd2404_reclaim_rw_err = 0;
+    g_opd2404_reclaim_rw_on = false;
+    g_opd2404_reclaim_fdt_pa = 0;
+    g_opd2404_reclaim_fdt_bytes = 0;
+    if (rw_check_out) {
+        *rw_check_out = false;
+    }
+
+    const char *args = PE_boot_args();
+    if (!args) {
+        args = "";
+    }
+    PadReclaimBootPolicy pol;
+    pad_reclaim_parse_boot_args(args, &pol);
+
+    /* 显式关闭（如 opd2404-reclaim-mask=0）快速返回：不映射任何额外物理地址 */
+    if (pol.bad_arg_seen) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_BAD_BOOT_ARG;
+        return 0;
+    }
+    if (pol.mask == 0U) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_OFF;
+        return 0;
+    }
+    if (pol.locked_by_build) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_LOCKED_BY_BUILD;
+        return 0;
+    }
+
+    /* 收集 /chosen 防火墙表、loader-inputs 与既有 outside 区间 */
+    DTEntry chosen = NULL;
+    const void *kept_ptr = NULL;
+    unsigned int kept_len = 0;
+    const void *inputs_ptr = NULL;
+    unsigned int inputs_len = 0;
+
+    if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_MISSING_KEPT;
+        return 0;
+    }
+    if (SecureDTGetProperty(chosen, "darwinboot-memory-outside-kept", &kept_ptr, &kept_len) != kSuccess) {
+        kept_ptr = NULL;
+        kept_len = 0;
+    }
+    if (SecureDTGetProperty(chosen, "darwinboot-loader-inputs", &inputs_ptr, &inputs_len) != kSuccess) {
+        inputs_ptr = NULL;
+        inputs_len = 0;
+    }
+
+    PadPhysRange existing[PAD_RECLAIM_MAX_OUTSIDE_SLOTS];
+    size_t existing_count = 0;
+    uint64_t eb = 0, ee = 0;
+    for (unsigned int i = 0; i < PAD_RECLAIM_MAX_OUTSIDE_SLOTS && arm_vm_outside_range(i, &eb, &ee); i++) {
+        if (ee > eb) {
+            existing[existing_count].base = eb;
+            existing[existing_count].size = ee - eb;
+            existing_count++;
+        }
+    }
+
+    PadPhysRange extra_excl[8];
+    size_t extra_excl_count = 0;
+    bool ramdisk_present = false;
+    bool payload_verified = false;
+    if (inputs_ptr && inputs_len >= 64U) {
+        const uint8_t *inp = (const uint8_t *)inputs_ptr;
+        /* Record 0 = DARWIN_INPUT_PAYLOAD_DISK, Record 1 = DARWIN_INPUT_INITRD (各 32 B) */
+        for (size_t idx = 0; idx < 2U; idx++) {
+            uint64_t ib = pad_reclaim_le64(inp + idx * 32U + 0U);
+            uint64_t is = pad_reclaim_le64(inp + idx * 32U + 8U);
+            uint32_t ist = (uint32_t)inp[idx * 32U + 20U] |
+                           ((uint32_t)inp[idx * 32U + 21U] << 8) |
+                           ((uint32_t)inp[idx * 32U + 22U] << 16) |
+                           ((uint32_t)inp[idx * 32U + 23U] << 24);
+            if (ib != 0ULL && is != 0ULL && extra_excl_count < 8U) {
+                extra_excl[extra_excl_count].base = ib;
+                extra_excl[extra_excl_count].size = is;
+                extra_excl_count++;
+            }
+            if (idx == 0U && (ist & 2U) != 0U) {
+                payload_verified = true;
+            }
+            if (idx == 1U && ib != 0ULL && is != 0ULL) {
+                ramdisk_present = true;
+            }
+        }
+    }
+
+    uint32_t prev_flag = 0;
+    bool used_prev = PE_parse_boot_argn("opd2404-prev-slot", &prev_flag, sizeof(prev_flag)) && prev_flag != 0;
+
+    /* 前置轻量门控检查（未通过时不映射 FDT） */
+    if (used_prev) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_PREV_SLOT;
+        return 0;
+    }
+    if (ramdisk_present || payload_verified) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_NON_DIRECT_UFS;
+        return 0;
+    }
+    if (pol.unsafe_override_seen) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_UNSAFE_OVERRIDE_ARG;
+        return 0;
+    }
+    if (pol.memory_outside_disabled || pol.conflict_switch_seen) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_CONFLICT_SWITCH;
+        return 0;
+    }
+    if (!pad_reclaim_validate_kept_table((const uint8_t *)kept_ptr, kept_len)) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_MISSING_KEPT;
+        return 0;
+    }
+
+    /* 只读映射并安全探测实机 ABL Entry FDT @ 0xB6A1B000（对齐到 16 KiB 页基址 0xB6A18000） */
+    const uint64_t fdt_pa = OPD2404_ABL_ENTRY_FDT_PA;
+    const uint64_t pg_mask = (uint64_t)PAGE_SIZE - 1ULL;
+    const uint64_t aligned_pa = fdt_pa & ~pg_mask;
+    const uint64_t page_off = fdt_pa - aligned_pa;
+
+    vm_offset_t hdr_va = io_map((vm_map_offset_t)aligned_pa, PAGE_SIZE,
+                                OPD2404_VM_WIMG_WCOMB, OPD2404_VM_PROT_READ, true);
+    if (!hdr_va) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_BAD_FDT;
+        return 0;
+    }
+    if (!ml_memory_probe(hdr_va + (vm_offset_t)page_off)) {
+        ml_io_unmap(hdr_va, PAGE_SIZE);
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_BAD_FDT;
+        return 0;
+    }
+    const uint8_t *hdr = (const uint8_t *)(hdr_va + (vm_offset_t)page_off);
+    uint32_t magic = pad_reclaim_be32(hdr + 0);
+    uint32_t totalsize = pad_reclaim_be32(hdr + 4);
+    uint32_t version = pad_reclaim_be32(hdr + 20);
+    ml_io_unmap(hdr_va, PAGE_SIZE);
+
+    if (magic != PAD_FDT_MAGIC || version < 17U || totalsize < 40U ||
+        totalsize > PAD_RECLAIM_MAX_FDT_BYTES ||
+        fdt_pa + (uint64_t)totalsize > OPD2404_ABL_ENTRY_FDT_LIMIT) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_BAD_FDT;
+        return 0;
+    }
+
+    const vm_size_t map_size = (vm_size_t)((page_off + (uint64_t)totalsize + pg_mask) & ~pg_mask);
+    vm_offset_t full_va = io_map((vm_map_offset_t)aligned_pa, map_size,
+                                 OPD2404_VM_WIMG_WCOMB, OPD2404_VM_PROT_READ, true);
+    if (!full_va) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_OUT_OF_MEMORY;
+        return 0;
+    }
+
+    PadReclaimInput in;
+    pad_reclaim_zero(&in, sizeof(in));
+    in.direct_ufs = true;
+    in.used_prev_slot = used_prev;
+    in.ramdisk_present = ramdisk_present;
+    in.payload_disk_verified = payload_verified;
+    in.fdt_pa = fdt_pa;
+    in.fdt_bytes = (const uint8_t *)(full_va + (vm_offset_t)page_off);
+    in.fdt_size = totalsize;
+    in.kept_bytes = (const uint8_t *)kept_ptr;
+    in.kept_size = kept_len;
+    in.existing_outside = existing;
+    in.existing_outside_count = existing_count;
+    in.extra_excludes = extra_excl;
+    in.extra_exclude_count = extra_excl_count;
+    in.span_low = (uint64_t)span_low;
+    in.span_high = (uint64_t)span_high;
+
+    g_opd2404_reclaim_fdt_pa = fdt_pa;
+    g_opd2404_reclaim_fdt_bytes = totalsize;
+
+    PadReclaimReason reason = pad_reclaim_solve(&in, args, &g_opd2404_reclaim_scratch, &g_opd2404_reclaim_result);
+    ml_io_unmap(full_va, map_size);
+
+    if (reason != PAD_RECLAIM_REASON_OK || !bases || !ends || max_ranges == 0U) {
+        return 0;
+    }
+    /* EARLY_BOOT 阶段尚未执行 pad_register_restart，挂上最小 PSCI 复位钩子确保异常时不卡死、自动回退 PREV */
+    if (PE_halt_restart == NULL) {
+        PE_halt_restart = pad_early_psci_restart;
+    }
+    g_opd2404_reclaim_rw_on = pol.rw_check;
+    if (rw_check_out) {
+        *rw_check_out = pol.rw_check;
+    }
+    uint32_t out_n = g_opd2404_reclaim_result.candidate_count;
+    if (out_n > max_ranges) {
+        out_n = max_ranges;
+    }
+    for (uint32_t i = 0; i < out_n; i++) {
+        bases[i] = g_opd2404_reclaim_result.candidates[i].base;
+        ends[i] = g_opd2404_reclaim_result.candidates[i].base +
+                  g_opd2404_reclaim_result.candidates[i].size;
+        if (regions) {
+            regions[i] = g_opd2404_reclaim_result.candidate_region[i];
+        }
+    }
+    return out_n;
+}
+
+static int
+pad_outside_memory_status SYSCTL_HANDLER_ARGS
+{
+    char text[640];
+    uint32_t adopted = (&ml_outside_memory_pages) ? ml_outside_memory_pages : 0u;
+    uint32_t refused = (&ml_outside_memory_refused) ? ml_outside_memory_refused : 0u;
+    size_t fdt_len = 0;
+    uint64_t fdt_pa = 0;
+    int fdt_rc = opd2404_entry_fdt_copy ? opd2404_entry_fdt_copy(NULL, 0, &fdt_len, &fdt_pa) : ENODEV;
+    snprintf(text, sizeof(text),
+             "adopted_pages=%u refused_pages=%u reclaim_reason=%u req_mask=0x%x rw=%u "
+             "reclaim_cands=%u reclaim_adopted=%u reclaim_refused=%u reclaim_rw_err=%u "
+             "reclaim_rsv=%u reclaim_dyn=%u mpss_mask=0x%x rsv_reusable=0x%x "
+             "b0=%u/%u/%u b1=%u/%u/%u b2=%u/%u/%u b3=%u/%u/%u "
+             "b4=%u/%u/%u b5=%u/%u/%u b6=%u/%u/%u b7=%u/%u/%u "
+             "boot_fdt_pa=%#llx boot_fdt_bytes=%u fdt_rc=%d fdt_pa=%#llx fdt_bytes=%zu\n",
+             adopted, refused,
+             (unsigned)g_opd2404_reclaim_result.reason,
+             g_opd2404_reclaim_result.requested_mask,
+             g_opd2404_reclaim_rw_on ? 1u : 0u,
+             g_opd2404_reclaim_result.candidate_count,
+             g_opd2404_reclaim_adopted,
+             g_opd2404_reclaim_refused,
+             g_opd2404_reclaim_rw_err,
+             g_opd2404_reclaim_result.fdt_rsv_nodes,
+             g_opd2404_reclaim_result.fdt_dynamic_nodes,
+             g_opd2404_reclaim_result.mpss_disabled_mask,
+             g_opd2404_reclaim_result.reusable_found_mask,
+             g_opd2404_reclaim_reg_adopted[0], g_opd2404_reclaim_reg_refused[0], g_opd2404_reclaim_reg_rw_err[0],
+             g_opd2404_reclaim_reg_adopted[1], g_opd2404_reclaim_reg_refused[1], g_opd2404_reclaim_reg_rw_err[1],
+             g_opd2404_reclaim_reg_adopted[2], g_opd2404_reclaim_reg_refused[2], g_opd2404_reclaim_reg_rw_err[2],
+             g_opd2404_reclaim_reg_adopted[3], g_opd2404_reclaim_reg_refused[3], g_opd2404_reclaim_reg_rw_err[3],
+             g_opd2404_reclaim_reg_adopted[4], g_opd2404_reclaim_reg_refused[4], g_opd2404_reclaim_reg_rw_err[4],
+             g_opd2404_reclaim_reg_adopted[5], g_opd2404_reclaim_reg_refused[5], g_opd2404_reclaim_reg_rw_err[5],
+             g_opd2404_reclaim_reg_adopted[6], g_opd2404_reclaim_reg_refused[6], g_opd2404_reclaim_reg_rw_err[6],
+             g_opd2404_reclaim_reg_adopted[7], g_opd2404_reclaim_reg_refused[7], g_opd2404_reclaim_reg_rw_err[7],
+             (unsigned long long)g_opd2404_reclaim_fdt_pa,
+             g_opd2404_reclaim_fdt_bytes,
+             fdt_rc, (unsigned long long)fdt_pa, fdt_len);
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_outside_memory, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_outside_memory_status, "A", "OPD2404 outside memory adoption counters and live Entry FDT probe");
+
+static int
+pad_entry_fdt_blob SYSCTL_HANDLER_ARGS
+{
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    if (!opd2404_entry_fdt_copy) {
+        return ENODEV;
+    }
+    size_t len = 0;
+    uint64_t pa = 0;
+    int rc = opd2404_entry_fdt_copy(NULL, 0, &len, &pa);
+    if (rc != 0) {
+        return rc;
+    }
+    if (!len || len > (2u * 1024u * 1024u)) {
+        return ENOENT;
+    }
+    if (!req->oldptr) {
+        return SYSCTL_OUT(req, NULL, len);
+    }
+    void *tmp = kalloc_data(len, Z_WAITOK);
+    if (!tmp) {
+        return ENOMEM;
+    }
+    size_t copied = 0;
+    rc = opd2404_entry_fdt_copy(tmp, len, &copied, NULL);
+    int error = (rc == 0 && copied == len) ? SYSCTL_OUT(req, tmp, copied) : (rc ? rc : ENOENT);
+    kfree_data(tmp, len);
+    return error;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_entry_fdt, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_entry_fdt_blob, "S", "OPD2404 read-only live ABL Entry FDT snapshot (root only)");
 
 static int
 pad_usb_status SYSCTL_HANDLER_ARGS
@@ -2484,7 +2846,7 @@ static void
 pad_register_restart(void)
 {
     pad_blackbox_init_reserved();
-    if (PE_halt_restart == NULL) {
+    if (PE_halt_restart == NULL || PE_halt_restart == pad_early_psci_restart) {
         PE_halt_restart = pad_halt_restart;
     }
 }

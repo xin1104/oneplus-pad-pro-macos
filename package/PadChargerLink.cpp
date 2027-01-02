@@ -4,8 +4,89 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <libkern/c++/OSSharedPtr.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
+
+namespace {
+inline uint32_t readBe32(const volatile uint8_t *p)
+{
+    return (static_cast<uint32_t>(p[0]) << 24) |
+           (static_cast<uint32_t>(p[1]) << 16) |
+           (static_cast<uint32_t>(p[2]) << 8) |
+           static_cast<uint32_t>(p[3]);
+}
+} // namespace
+
+// Pure read-only capture of ABL's live Entry FDT sitting in reserved Kernel tail
+// (0xB6A1B000 on OPD2404, strictly below PadAudio 0xB7000000). Never writes DRAM.
+extern "C" int opd2404_entry_fdt_copy(void *dst, size_t cap, size_t *out_len, uint64_t *out_pa)
+{
+    constexpr uint64_t kDefaultFdtPa = 0xB6A1B000ULL;
+    constexpr uint64_t kMinPa = 0xB6000000ULL;
+    constexpr uint64_t kMaxPa = 0xB7000000ULL; // strictly below PadAudio 0xB7000000
+    constexpr uint32_t kMaxBytes = 0x200000u;
+
+    uint64_t pa = kDefaultFdtPa;
+    (void)PE_parse_boot_argn("opd2404-fdt-pa", &pa, sizeof(pa));
+    if (pa < kMinPa || pa >= kMaxPa || (pa & 3ULL) != 0ULL) {
+        return EINVAL;
+    }
+
+    const uint64_t hdrBase = pa & ~0xFFFULL;
+    const uint64_t hdrOff = pa - hdrBase;
+    const uint32_t hdrMapLen = static_cast<uint32_t>(((hdrOff + 40ULL + 0xFFFULL) & ~0xFFFULL));
+    if (hdrBase + hdrMapLen > kMaxPa) {
+        return EINVAL;
+    }
+    uint32_t total = 0;
+    {
+        OSSharedPtr<IOMemoryDescriptor> mem(IOMemoryDescriptor::withPhysicalAddress(
+            hdrBase, hdrMapLen, kIODirectionIn), OSNoRetain);
+        OSSharedPtr<IOMemoryMap> map(mem ? mem->map(kIOMapInhibitCache | kIOMapReadOnly) : nullptr,
+                                     OSNoRetain);
+        if (!map) {
+            return ENOMEM;
+        }
+        const volatile uint8_t *hdr = reinterpret_cast<const volatile uint8_t *>(map->getVirtualAddress()) + hdrOff;
+        const uint32_t magic = readBe32(hdr);
+        total = readBe32(hdr + 4);
+        const uint32_t version = readBe32(hdr + 20);
+        const uint32_t lastComp = readBe32(hdr + 24);
+        if (magic != 0xD00DFEEDu || total < 64u || total > kMaxBytes ||
+            version < 17u || lastComp > 17u || pa + total > kMaxPa) {
+            return ENOENT;
+        }
+    }
+
+    if (out_len) *out_len = total;
+    if (out_pa) *out_pa = pa;
+    if (!dst) {
+        return 0;
+    }
+    if (cap < total) {
+        return ENOSPC;
+    }
+
+    const uint64_t mapLen = ((hdrOff + total + 0xFFFULL) & ~0xFFFULL);
+    if (hdrBase + mapLen > kMaxPa) {
+        return EINVAL;
+    }
+    OSSharedPtr<IOMemoryDescriptor> fullMem(IOMemoryDescriptor::withPhysicalAddress(
+        hdrBase, static_cast<IOByteCount>(mapLen), kIODirectionIn), OSNoRetain);
+    OSSharedPtr<IOMemoryMap> fullMap(fullMem ? fullMem->map(kIOMapInhibitCache | kIOMapReadOnly) : nullptr,
+                                     OSNoRetain);
+    if (!fullMap) {
+        return ENOMEM;
+    }
+    const volatile uint8_t *src = reinterpret_cast<const volatile uint8_t *>(fullMap->getVirtualAddress()) + hdrOff;
+    uint8_t *out = static_cast<uint8_t *>(dst);
+    for (uint32_t i = 0; i < total; ++i) {
+        out[i] = src[i];
+    }
+    return 0;
+}
 
 extern "C" unsigned opd2404_charger_report(char *out, size_t room)
 {

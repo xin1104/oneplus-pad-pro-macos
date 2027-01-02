@@ -116,6 +116,23 @@ unique_chip_id = "required"
 owned_memory_size = "0x180000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
+# 13 条 16 KiB 对齐低址硬保护区（写入 /chosen/darwinboot-memory-outside-kept，共 208 字节），
+# 在 XNU 侧拦截低址活跃固件、共享内存与固定 DMA 区间，与实机 19 段现存 outside 区间零重叠。
+owned_memory_outside_reserved = [
+  "0x80000000:0x01200000", # HYP (gunyah_hyp + cpusys_vm)
+  "0x81A00000:0x00200000", # XBL_DT + XBL_Ramdump (RSRV0 0x816E0000+0x320000 交由受控掩码 bit5 管理)
+  "0x81C00000:0x000F8000", # AOP/cmd-db + PadReserved00 + UEFI_Log/Stage0 mailbox + PadReserved01
+  "0x81D00000:0x00220000", # SMEM (2 MiB) + adsp_mhi_region (128 KiB)
+  "0x824A0000:0x00360000", # PvmFw + global_sync + tz_stat (QDSS 0x82800000+0x2000000 交由受控掩码 bit3 管理)
+  "0x84800000:0x00200000", # qlink_logging_region
+  "0x9B000000:0x08180000", # PIL 非 MPSS 活跃子系统 (q6_mpss_dtb/ZAP/Iris33/ADSP/camera/cvp/cdsp)
+  "0xA4F00000:0x00008000", # device_info_mem (PadReserved14; DBI_Dump 0xA6100000+0xF00000 交由受控掩码 bit4 管理)
+  "0xB7000000:0x00050000", # PadAudio ADSP 32-bit DMA
+  "0xB7080000:0x00040000", # PadFastRpc sensorspd DMA
+  "0xD4E20000:0x02DE0000", # hwfence-shmem + Display_Reserved
+  "0xD8000000:0x09BB0000", # tz_merged + TZApps TZ 私有未授权段 (自由段与 reusable VM 池交由受控掩码 bit2/bit7 管理)
+  "0xFF800000:0x00600000", # llcc_lpi_region (PadReserved13)
+]
 root_match_volume_uuid = "A1F403C5-3F35-493E-9265-223E2549ECF9"
 
 [adt.chosen.string]
