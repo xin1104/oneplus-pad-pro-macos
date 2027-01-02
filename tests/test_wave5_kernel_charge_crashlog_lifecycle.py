@@ -194,6 +194,17 @@ int main(void) {
 #include <string.h>
 #define Z_WAITOK 0
 #define Z_ZERO 1
+static size_t test_strlcpy(char *dst, const char *src, size_t cap) {
+    const size_t len = strlen(src);
+    if (cap) {
+        const size_t copy = len < cap - 1 ? len : cap - 1;
+        memcpy(dst, src, copy);
+        dst[copy] = '\0';
+    }
+    return len;
+}
+#undef strlcpy
+#define strlcpy test_strlcpy
 struct sysctl_req { char out[64]; size_t out_len; };
 static int g_allocs = 0, g_frees = 0, g_fail_alloc = 0;
 static void *kalloc_data(size_t n, int flags) {
