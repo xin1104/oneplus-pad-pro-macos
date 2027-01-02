@@ -24,17 +24,17 @@ class PadMemoryReclaimTests(unittest.TestCase):
         src = ROOT / "tests/pad_memory_reclaim.c"
         with tempfile.TemporaryDirectory() as tmp:
             for extra_flags, tag in (
-                ([], "s2=0 s3=0 ext=0"),
+                ([], "s2=1 s3=1 ext=1"),
                 (
                     [
-                        "-DPAD_ENABLE_STAGE2_MPSS_RECLAIM=1",
-                        "-DPAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM=1",
-                        "-DPAD_ENABLE_EXTENDED_RECLAIM_MASK=1",
+                        "-DPAD_ENABLE_STAGE2_MPSS_RECLAIM=0",
+                        "-DPAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM=0",
+                        "-DPAD_ENABLE_EXTENDED_RECLAIM_MASK=0",
                     ],
-                    "s2=1 s3=1 ext=1",
+                    "s2=0 s3=0 ext=0",
                 ),
             ):
-                exe = Path(tmp) / ("test_reclaim_" + ("unlocked" if extra_flags else "locked"))
+                exe = Path(tmp) / ("test_reclaim_" + ("locked" if extra_flags else "default"))
                 subprocess.run(
                     ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", *extra_flags, str(src), "-o", str(exe)],
                     check=True,
@@ -102,26 +102,46 @@ class PadMemoryReclaimTests(unittest.TestCase):
             for ob, osz in live_outside:
                 self.assertFalse(kb < ob + osz and ob < kb + ks, f"{kb:#x}+{ks:#x} overlaps {ob:#x}+{osz:#x}")
 
-    def test_release_boot_args_forbid_unsafe_pa_and_experimental_reclaim(self):
+    def test_release_boot_args_forbid_unsafe_pa_and_validate_reclaim_args(self):
         for bad in (
             "-v audio-pa=0xb7000000",
             "-v opd2404-blackbox-pa=0xac000000",
-            "-v opd2404-reclaim-kernel=1",
-            "-v opd2404-reclaim-kernel=2",
-            "-v opd2404-reclaim-mpss=1",
-            "-v opd2404-reclaim-mask=0xff",
-            "-v opd2404-reclaim-rw=1",
+            "-v opd2404-reclaim-kernel=3",
+            "-v opd2404-reclaim-kernel=",
+            "-v opd2404-reclaim-kernel",
+            "-v opd2404-reclaim-mpss=2",
+            "-v opd2404-reclaim-mask=0x100",
+            "-v opd2404-reclaim-mask=-1",
+            "-v opd2404-reclaim-mask=xyz",
+            "-v opd2404-reclaim-mask=",
+            "-v opd2404-reclaim-mask",
+            "-v opd2404-reclaim-rw=2",
             {"audio-pa": "0xb7000000"},
             {"opd2404-blackbox-pa": "0xac000000"},
-            {"opd2404-reclaim-kernel": "1"},
-            {"opd2404-reclaim-mpss": 1},
-            {"opd2404-reclaim-mask": "0x01"},
-            {"opd2404-reclaim-rw": 1},
+            {"opd2404-reclaim-kernel": "3"},
+            {"opd2404-reclaim-mpss": 2},
+            {"opd2404-reclaim-mask": "0x100"},
+            {"opd2404-reclaim-mask": 256},
+            {"opd2404-reclaim-mask": True},
+            {"opd2404-reclaim-rw": 2},
         ):
             with self.subTest(bad=bad), self.assertRaises(prebuilt.ComplianceError):
                 prebuilt.audit_kernel_args(bad)
-        # 显式设为 0 允许通过
-        prebuilt.audit_kernel_args("-v opd2404-reclaim-kernel=0 opd2404-reclaim-mpss=0 opd2404-reclaim-mask=0 opd2404-reclaim-rw=0")
+        # 默认省略（开箱默认开启 8 路）、显式 0（一键关闭）及合法排障掩码均允许通过
+        for good in (
+            "-v serial=3",
+            "-v opd2404-reclaim-mask=0",
+            "-v opd2404-reclaim-mask=0x00 opd2404-reclaim-rw=0",
+            "-v opd2404-reclaim-mask=0xff opd2404-reclaim-rw=1",
+            "-v opd2404-reclaim-mask=0x01 opd2404-reclaim-rw=0",
+            "-v opd2404-reclaim-kernel=0 opd2404-reclaim-mpss=0",
+            "-v opd2404-reclaim-kernel=1 opd2404-reclaim-mpss=1",
+            {"opd2404-reclaim-mask": 0},
+            {"opd2404-reclaim-mask": "0xff", "opd2404-reclaim-rw": 1},
+            {"opd2404-reclaim-kernel": 2, "opd2404-reclaim-mpss": 1},
+        ):
+            with self.subTest(good=good):
+                prebuilt.audit_kernel_args(good)
 
     def test_adt_outside_kept_upsert_audit_and_legacy_stage_boot_migration(self):
         data, _slots = make_valid_adt_template()

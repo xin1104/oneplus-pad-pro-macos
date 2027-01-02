@@ -5,9 +5,10 @@ Allow OPD2404 (XNU_PAD_DIRECT_UFS) to supply additional low-DDR ranges
 verified against the live ABL Entry FDT and /chosen/darwinboot-memory-outside-kept
 during ml_adopt_outside_memory(), using the exact same pmap_adopt_outside_page()
 and vm_page_create_canonical() path before max_mem is finalized.
-Supports per-region attribution and optional boot-time per-4 KiB physical
-write-flush-readback-zero validation (opd2404-reclaim-rw=1).
-Default-off unless explicitly enabled by boot-arg; fail-closed on any guard violation.
+Supports per-region attribution and boot-time per-4 KiB sampled physical
+write-flush-readback-zero validation (default-on with opd2404-reclaim-rw=1).
+Enabled by default on OPD2404 Direct-UFS (disable via opd2404-reclaim-mask=0);
+fail-closed on any guard violation.
 ---
  osfmk/arm64/machine_routines.c | 79 ++++++++++++++++++++++++++++++++++++++++++
  1 file changed, 79 insertions(+)

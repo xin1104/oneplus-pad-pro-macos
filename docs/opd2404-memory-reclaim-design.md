@@ -7,11 +7,12 @@
 - **当前实现路线与文档口径说明**：
   - **现行落地路线（XNU 侧受控接管，见第 9–10 节）**：当前仓库实际合入的是 **XNU `ml_adopt_outside_memory()` 接管路径**（[opd2404-memory-reclaim.patch](../patches/xnu/opd2404-memory-reclaim.patch) + [KernelSupport.c](../package/KernelSupport.c) + [PadMemoryReclaim.h](../package/PadMemoryReclaim.h)）配合 13 条 / `208 B` 的 `/chosen/darwinboot-memory-outside-kept` 内核硬防火墙（[board.toml](../board.toml)）。
   - **历史方案快照说明**：下文 **第 1–8 节**为早期 UEFI `DarwinBoot` 交接期方案设计及 Codex 首轮审查的历史快照；[PadMemoryReclaim.h](../package/PadMemoryReclaim.h) 中保留的 EFI 原始表校验与最终 `outside` 表过滤辅助函数（`pad_reclaim_validate_raw_reserved`、`pad_reclaim_filter_outside_table`）当前**仅在主机端单元测试（[pad_memory_reclaim.c](../tests/pad_memory_reclaim.c)）中使用，未接入实机 `DarwinBoot` EBS 循环**，不作为 EFI 集成验收证据。
-- **默认编译锁与正式发布边界**：
-  - 仓库源码默认**全部编译锁关闭**（`PAD_ENABLE_STAGE2_MPSS_RECLAIM=0`、`PAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM=0`、`PAD_ENABLE_EXTENDED_RECLAIM_MASK=0`），且默认不带回收 boot-arg 时**零行为变化**；
-  - 正式发布包审计（[installer/prebuilt.py](../installer/prebuilt.py)）**严格禁止** `audio-pa`、`opd2404-blackbox-pa` 及一切非零 `opd2404-reclaim-*` 参数；
+- **默认启用策略与安全熔断边界**：
+  - 仓库源码**默认开启 8 路保留内存回收（`0xff`，`+1,027.44 MiB`）与启动期抽样物理读写校验（`rw=1`）**（`PAD_ENABLE_STAGE2_MPSS_RECLAIM=1`、`PAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM=1`、`PAD_ENABLE_EXTENDED_RECLAIM_MASK=1`，仍允许构建期显式传 `0` 按位锁定）；用户无需修改 `unixnu.toml` 即可开箱受益；
+  - 支持 **`opd2404-reclaim-mask=0` 一键关闭回收**（零额外映射快速返回）及 `opd2404-reclaim-rw=0` 关闭抽样校验；同时保留全路径硬熔断（`PREV` 槽自动禁用 `reason=7`、缺少或残缺 13 条 `kept` 表 `reason=8`、非 Direct-UFS `reason=6`、`audio-pa` / `opd2404-blackbox-pa` `reason=4`、`memory-outside=0` / 互斥旧开关 `reason=5`、畸形 FDT `reason=9`）；
+  - 正式发布包审计（[installer/prebuilt.py](../installer/prebuilt.py)）持续**严格禁止** `audio-pa`、`opd2404-blackbox-pa` 并校验 13 条 `darwinboot-memory-outside-kept`；对 `opd2404-reclaim-*` 允许省略（默认开启）、允许显式 `0`（一键关闭）及合法掩码/模式值（拒绝越界或畸形值）；
   - 现行固定硬保护表为 **13 条 / `208 B` / 合计 `366.125 MiB`**（16 KiB 对齐、升序、互不重叠，SHA-256 `5aa9fa0f092777366f21ee29fd57b3a663035d695fa54e259af44e2b9aec0e70`），与实机 19 段现存 `outside` 区间零重叠。
-  - **剩余未验证边界**：同一构建下手动/自动 `PREV` 选槽（`reclaim_reason=7`）配对实测、跨 SKU（8 / 16 / 24 GiB）与非 Direct-UFS 边界、多日长稳与专项安全评估均尚未补齐，因此默认关闭门禁保持不变。
+  - **剩余未验证边界**：同一构建下手动/自动 `PREV` 选槽（`reclaim_reason=7`）配对实测、跨 SKU（8 / 16 / 24 GiB）与非 Direct-UFS 边界、多日长稳与专项安全评估仍待后续补齐（遇到任意异常可通过 `opd2404-reclaim-mask=0` 一键回退或由 `PREV` 槽自动熔断兜底）。
 
 ### 实机只读基线摘要（2027-01-02，未开启回收前）
 - 高址主窗口 `0x880000000..0xB00000000`（`10,240 MiB`）扣除 2 段 ABL 空洞 `0x8AF900000+7 MiB`、`0x8B7F00000+129 MiB`（共 `136 MiB`）= `10,104 MiB`。
@@ -158,7 +159,7 @@
 1. [board.toml](../board.toml) `[payload.adt]` `owned_memory_outside_reserved` -> `/chosen/darwinboot-memory-outside-kept`（XNU 侧硬防火墙，`13 × 16 = 208 B`；与实机 19 段现存 `outside` 区间零重叠，不会导致 XNU 64 段拆分溢出）；
 2. [PadMemoryReclaim.h](../package/PadMemoryReclaim.h) 静态 `kPadFixedKeepouts[]`（求解器硬保护表）。
 
-> **相较早期草稿的演进说明**：在实机 Stage 0 Entry FDT 核实后，原草稿中合并锁定的 `RSRV0` (`0x816E0000+0x320000`)、`QDSS` (`0x82800000+0x2000000`)、`DBI_Dump` (`0xA6100000+0xF00000`) 以及 `TZApps` 自由段/`trust_ui_vm + oem_vm` (`0xE1BB0000..0xFC800000`) 已从静态硬保护表中拆出，交由 8 位受控掩码（bit 2/3/4/5/7，默认编译锁 `PAD_ENABLE_EXTENDED_RECLAIM_MASK=0` 关闭）按实时 FDT 条件管理；下表为当前仓库生效的 13 条精确硬保护表。
+> **相较早期草稿的演进说明**：在实机 Stage 0 Entry FDT 与 8 路全开实测（含相机开流与 386.5 秒 S2idle D4 睡醒闭环）验证后，原草稿中合并锁定的 `RSRV0` (`0x816E0000+0x320000`)、`QDSS` (`0x82800000+0x2000000`)、`DBI_Dump` (`0xA6100000+0xF00000`) 以及 `TZApps` 自由段/`trust_ui_vm + oem_vm` (`0xE1BB0000..0xFC800000`) 已从静态硬保护表中拆出，交由 8 位受控掩码（bit 2/3/4/5/7，默认开启并支持 `opd2404-reclaim-mask=0` 一键关闭及编译宏传 `0` 锁定）按实时 FDT 条件管理；下表为当前仓库生效的 13 条精确硬保护表。
 
 | 序号 | 物理区间 (`BASE:SIZE`) | 覆盖对象与源码依据 |
 |---:|---|---|
@@ -176,7 +177,7 @@
 | 12 | `0xD8000000:0x09BB0000` | `tz_merged` + `TZApps` TZ 私有未授权段（`0xD8000000..0xE1BB0000`；自由段与 `reusable` VM 池交由受控掩码 bit 2 / bit 7 管理） |
 | 13 | `0xFF800000:0x00600000` | `llcc_lpi_region` (`PadReserved13`，止于 `PadRam08 0xFFE00000`) |
 
-> **核验**：上面 13 条区间（`208 B`）全部精确避开实机全部 19 段现存 `darwinboot-memory-outside`（误差 0 字节），且均满足 16 KiB 对齐（第 3 条 `0x81C00000..0x81CF8000` 完整覆盖 `PadReserved01` 并无缝接 `PadRam00 0x81CF8000`；第 8 条 `0xA4F00000:0x8000` 为 32 KiB 整数倍；第 11 条 `0xD4E20000` 正好接 `PadRam05` 终点 `0xD4E20000`）。此外在默认编译锁下，`Kernel` 尾部 `0xB6000000..0xB8000000`、前段 `0xA8000000..0xAC000000` 及全部扩展位均处于锁定关闭状态。
+> **核验**：上面 13 条区间（`208 B`）全部精确避开实机全部 19 段现存 `darwinboot-memory-outside`（误差 0 字节），且均满足 16 KiB 对齐（第 3 条 `0x81C00000..0x81CF8000` 完整覆盖 `PadReserved01` 并无缝接 `PadRam00 0x81CF8000`；第 8 条 `0xA4F00000:0x8000` 为 32 KiB 整数倍；第 11 条 `0xD4E20000` 正好接 `PadRam05` 终点 `0xD4E20000`）。此外 `Kernel` 尾部 `0xB6000000..0xB8000000` 始终硬排除，且任何启动期故障均可通过 `opd2404-reclaim-mask=0` 一键关闭或由 `PREV` 槽自动熔断回退。
 
 ### 4.3 发布/打包/OTA 链路同步修订（封闭 Codex P1-4）
 1. [board.toml](../board.toml#L113-L119) `[payload.adt]`：写入上述 13 条 `owned_memory_outside_reserved`。
@@ -439,10 +440,11 @@ typedef struct {
   - 睡醒后执行 `hw.opd2404_camera_test=10` 复抓 **25 帧** `rc=0`（`975.5 ms`，`power: parks=1 vetoes=0 sleep_prepared=0`，新帧 `sha256=2cb8f3f1e1b70a3e`，非零字节 `81.17%`）；
   - GPU（`fault_reset=0`）、DPU（`DPU_SLEEP down=2 up=1 to=0/0`、`RPMH_VOTE ok=338 fail=0`）、UFS（`async ops=797712 errs=0`）、Audio（`errors=0 timeouts=0`）、SMEM（`adsp cnt 127261 -> 180107`）、Wi-Fi、Bluetooth、USB/xHCI/Charger、Watchdog 与 Blackbox 全部零故障。
 
-### 10.5 仓库默认保护边界与剩余未验证项
+### 10.5 仓库默认启用策略、一键回退与剩余未验证项
 
-- **仓库默认保护边界**：[package/PadMemoryReclaim.h](../package/PadMemoryReclaim.h) 默认保持 `PAD_ENABLE_STAGE2_MPSS_RECLAIM=0`、`PAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM=0`、`PAD_ENABLE_EXTENDED_RECLAIM_MASK=0`，且无回收 boot-arg 时零行为变化；[installer/prebuilt.py](../installer/prebuilt.py) 在正式发布审计中持续禁止 `audio-pa`、`opd2404-blackbox-pa` 及非零 `opd2404-reclaim-*` 参数。
-- **剩余未验证项（维持默认关闭的原因）**：
-  1. **手动 / 自动 `PREV` 选槽配对实测**：需在同一构建下补齐实际切入 `PREV` 槽触发 `reclaim_reason=7`（`PAD_RECLAIM_REASON_PREV_SLOT`）与正常槽的配对实测记录；
-  2. **跨 SKU 与非 Direct-UFS 边界**：当前实机数据仅覆盖 12 GiB Direct-UFS，8 / 16 GiB 实机与 24 GiB 高址窗口支持及非 Direct-UFS 构建均未验收；
-  3. **长稳与专项安全评估**：多日连续运行、多轮 S2idle 循环长稳测试及独立安全评估待后续补齐后再决定是否放开默认发布范围。
+- **仓库默认启用策略**：[package/PadMemoryReclaim.h](../package/PadMemoryReclaim.h) 默认开启全部 8 路回收（`PAD_ENABLE_STAGE2_MPSS_RECLAIM=1`、`PAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM=1`、`PAD_ENABLE_EXTENDED_RECLAIM_MASK=1`，仍保留 `#ifndef` 允许构建期显式传 `0` 锁定）；在 Direct-UFS、非 `PREV` 槽、13 条 `darwinboot-memory-outside-kept` 完整且无冲突参数时，不传任何 reclaim boot-args 即默认启用 `0xff`（`+1,027.44 MiB`）+ `rw=1` 抽样校验。
+- **一键关闭与硬熔断兜底**：在 `unixnu.toml` 中追加 `opd2404-reclaim-mask=0` 即可一键关闭全部回收（零额外映射快速返回）；`UsedPrev == TRUE`（`reason=7`）、旧 ADT 缺失/残缺 13 条 `kept` 表（`reason=8`）、非 Direct-UFS（`reason=6`）、`audio-pa` / `opd2404-blackbox-pa`（`reason=4`）、`memory-outside=0` / 互斥旧开关（`reason=5`）仍 100% 硬熔断。[installer/prebuilt.py](../installer/prebuilt.py) 持续禁止 `audio-pa` / `opd2404-blackbox-pa` 并校验 `opd2404-reclaim-*` 参数合法性（允许省略默认开启、允许 `0` 关闭与合法掩码，拒绝越界/畸形值）。
+- **剩余待补充验证项**：
+  1. **手动 / 自动 `PREV` 选槽配对实测**：在同一构建下补齐实际切入 `PREV` 槽触发 `reclaim_reason=7`（`PAD_RECLAIM_REASON_PREV_SLOT`）与正常槽的配对实测记录；
+  2. **跨 SKU 与非 Direct-UFS 边界**：当前实机数据覆盖 12 GiB Direct-UFS，8 / 16 GiB 实机与 24 GiB 高址窗口支持及非 Direct-UFS 构建待后续补齐验证；
+  3. **长稳与专项安全评估**：多日连续运行、多轮 S2idle 循环长稳测试及独立安全评估待后续补齐。

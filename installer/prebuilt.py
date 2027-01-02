@@ -697,12 +697,34 @@ _FORBIDDEN_RELEASE_BOOT_KEYS = (
     "audio-pa",
     "opd2404-blackbox-pa",
 )
-_LOCKED_ZERO_RELEASE_BOOT_KEYS = (
-    "opd2404-reclaim-kernel",
-    "opd2404-reclaim-mpss",
-    "opd2404-reclaim-mask",
-    "opd2404-reclaim-rw",
-)
+_RECLAIM_BOOT_KEY_LIMITS = {
+    "opd2404-reclaim-kernel": (2, False),
+    "opd2404-reclaim-mpss": (1, False),
+    "opd2404-reclaim-mask": (0xFF, True),
+    "opd2404-reclaim-rw": (1, False),
+}
+
+
+def _audit_reclaim_boot_value(key, value, *, has_value=True):
+    max_val, allow_hex = _RECLAIM_BOOT_KEY_LIMITS[key]
+    if not has_value or isinstance(value, bool):
+        raise ComplianceError(f"正式启动参数 {key} 取值无效")
+    if isinstance(value, int):
+        parsed = value
+    elif isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ComplianceError(f"正式启动参数 {key} 取值无效")
+        if allow_hex and re.fullmatch(r"0[xX][0-9a-fA-F]+", raw):
+            parsed = int(raw, 16)
+        elif re.fullmatch(r"[0-9]+", raw):
+            parsed = int(raw, 10)
+        else:
+            raise ComplianceError(f"正式启动参数 {key} 取值无效: {value!r}")
+    else:
+        raise ComplianceError(f"正式启动参数 {key} 取值无效: {value!r}")
+    if parsed < 0 or parsed > max_val:
+        raise ComplianceError(f"正式启动参数 {key} 超出允许范围 (0..{max_val:#x}): {value!r}")
 
 
 def audit_kernel_args(value):
@@ -712,8 +734,8 @@ def audit_kernel_args(value):
                 raise ComplianceError("正式包的指令修正只能来自板级 ADT 清单")
             if key in _FORBIDDEN_RELEASE_BOOT_KEYS:
                 raise ComplianceError(f"正式启动配置禁止 {key}")
-            if key in _LOCKED_ZERO_RELEASE_BOOT_KEYS and str(entry).strip() != "0":
-                raise ComplianceError(f"正式启动配置禁止开启实验回收参数 {key}")
+            if key in _RECLAIM_BOOT_KEY_LIMITS:
+                _audit_reclaim_boot_value(key, entry)
             if key == "kern.maxvnodes" or (key == "sleep-disabled" and entry != 1):
                 raise ComplianceError(f"正式启动配置冲突 {key}")
             if key in _AKS_DEFAULTS and (type(entry) is not int or entry != _AKS_DEFAULTS[key]):
@@ -729,8 +751,8 @@ def audit_kernel_args(value):
                 raise ComplianceError("正式包的指令修正只能来自板级 ADT 清单")
             if key in _FORBIDDEN_RELEASE_BOOT_KEYS:
                 raise ComplianceError(f"正式启动参数禁止 {key}")
-            if key in _LOCKED_ZERO_RELEASE_BOOT_KEYS and (not sep or option != "0"):
-                raise ComplianceError(f"正式启动参数禁止开启实验回收参数 {key}")
+            if key in _RECLAIM_BOOT_KEY_LIMITS:
+                _audit_reclaim_boot_value(key, option, has_value=bool(sep))
             if key == "kern.maxvnodes":
                 raise ComplianceError("正式启动参数禁止覆盖动态 vnode 缓存大小")
             expected = {"sleep-disabled": "1", "ethernet": "1", "opd2404-wifi-pcie": "4",

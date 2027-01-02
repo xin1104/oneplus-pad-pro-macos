@@ -3,7 +3,8 @@
  * OPD2404 / SM8650 受控低址物理内存回收求解器与防护门禁（纯 freestanding C11）。
  *
  * 设计约束（对应 docs/opd2404-memory-reclaim-design.md）：
- *  1. 严格基于实机 ABL Entry FDT v17 求交与扣减，默认关闭、零堆分配、全路径 fail-closed。
+ *  1. 严格基于实机 ABL Entry FDT v17 求交与扣减，默认启用编译允许的全部 8 路回收
+ *     （0xff + 启动期抽样校验 rw=1），支持 opd2404-reclaim-mask=0 一键关闭、零堆分配、全路径 fail-closed。
  *  2. 13 条 16 KiB 对齐固定硬保护区与 board.toml [payload.adt].owned_memory_outside_reserved
  *     完全一致，覆盖 HYP/XBL/AOP/UEFI_Log/SMEM/adsp_mhi/PvmFw/global_sync/tz_stat/qlink/
  *     PIL 非 MPSS(ZAP/Iris33/ADSP/camera/cvp/cdsp)/device_info/PadAudio/PadFastRpc/hwfence/
@@ -17,7 +18,7 @@
  *     - bit5 (0x20): RSRV0             [0x816E0000, 0x81A00000) (3.125 MiB)
  *     - bit6 (0x40): Kernel head       [0xA8000000, 0xAC000000) (64.00 MiB)
  *     - bit7 (0x80): trust_ui/oem_vm   [0xF3800000, 0xFC800000) (144.00 MiB，需 reusable 且无 no-map)
- *     其中 bit1/bit6 与扩展位 bit2/3/4/5/7 均带独立编译锁，仓库默认关闭。
+ *     bit1/bit6 与扩展位 bit2/3/4/5/7 默认编译开启，并保留编译宏允许构建期显式传 0 按位锁死。
  *  4. 遇到 audio-pa=、opd2404-blackbox-pa=、memory-outside=0、outside-unused-pil=1、
  *     outside-splash-tail=1、非 Direct-UFS、PREV 回退槽、缺失或残缺 kept 表、畸形 FDT、
  *     或受控区间已与现有 outside 表重叠时，一律熔断返回 0 段。
@@ -30,15 +31,15 @@
 #include <stdint.h>
 
 #ifndef PAD_ENABLE_STAGE2_MPSS_RECLAIM
-#define PAD_ENABLE_STAGE2_MPSS_RECLAIM 0
+#define PAD_ENABLE_STAGE2_MPSS_RECLAIM 1
 #endif
 
 #ifndef PAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM
-#define PAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM 0
+#define PAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM 1
 #endif
 
 #ifndef PAD_ENABLE_EXTENDED_RECLAIM_MASK
-#define PAD_ENABLE_EXTENDED_RECLAIM_MASK 0
+#define PAD_ENABLE_EXTENDED_RECLAIM_MASK 1
 #endif
 
 #define PAD_RECLAIM_GRANULE             0x4000ULL
@@ -514,6 +515,22 @@ pad_reclaim_parse_u32_auto(const char *s, size_t len, uint32_t *out)
 	return pad_reclaim_parse_u32_exact(s, len, out);
 }
 
+static inline uint32_t
+pad_reclaim_build_allowed_mask(void)
+{
+	uint32_t mask = PAD_RECLAIM_BIT_KERNEL_MID;
+#if PAD_ENABLE_STAGE2_MPSS_RECLAIM
+	mask |= PAD_RECLAIM_BIT_MPSS;
+#endif
+#if PAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM
+	mask |= PAD_RECLAIM_BIT_KERNEL_HEAD;
+#endif
+#if PAD_ENABLE_EXTENDED_RECLAIM_MASK
+	mask |= PAD_RECLAIM_EXTENDED_BITS;
+#endif
+	return mask;
+}
+
 static inline bool
 pad_reclaim_mask_locked_by_build(uint32_t mask)
 {
@@ -621,14 +638,30 @@ pad_reclaim_parse_boot_args(const char *boot_args, PadReclaimBootPolicy *out)
 			}
 		}
 	}
-	uint32_t mask = raw_mask;
-	if (out->kernel_mode == 1U) {
-		mask |= PAD_RECLAIM_BIT_KERNEL_MID;
-	} else if (out->kernel_mode == 2U) {
-		mask |= PAD_RECLAIM_BIT_KERNEL_MID | PAD_RECLAIM_BIT_KERNEL_HEAD;
+	if (out->bad_arg_seen) {
+		out->mask = 0U;
+		out->rw_check = false;
+		out->locked_by_build = false;
+		return;
 	}
-	if (out->mpss_mode == 1U) {
-		mask |= PAD_RECLAIM_BIT_MPSS;
+	uint32_t mask = 0U;
+	if (!seen_mask && !seen_kernel && !seen_mpss) {
+		/* 未显式指定回收参数时默认启用当前编译宏允许的全部位（默认 0xff 8 路） */
+		mask = pad_reclaim_build_allowed_mask();
+	} else {
+		mask = raw_mask;
+		if (out->kernel_mode == 1U) {
+			mask |= PAD_RECLAIM_BIT_KERNEL_MID;
+		} else if (out->kernel_mode == 2U) {
+			mask |= PAD_RECLAIM_BIT_KERNEL_MID | PAD_RECLAIM_BIT_KERNEL_HEAD;
+		}
+		if (out->mpss_mode == 1U) {
+			mask |= PAD_RECLAIM_BIT_MPSS;
+		}
+	}
+	if (!seen_rw) {
+		/* 开启回收时默认启用启动期抽样物理读写校验，允许显式 opd2404-reclaim-rw=0 关闭 */
+		out->rw_check = (mask != 0U);
 	}
 	out->mask = mask;
 	out->locked_by_build = pad_reclaim_mask_locked_by_build(mask);

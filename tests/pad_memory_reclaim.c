@@ -2,8 +2,8 @@
 /*
  * OPD2404 低址内存回收求解器与防护门禁主机端 C 单元/对抗测试。
  * 支持两种编译宏组合：
- *  - 默认模式（Stage 2/3 编译锁为 0）
- *  - 解锁模式（-DPAD_ENABLE_STAGE2_MPSS_RECLAIM=1 -DPAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM=1）
+ *  - 默认模式（Stage 2/3 及扩展位默认均为 1，无参数即默认开启 8 路 0xff + rw=1）
+ *  - 显式锁定模式（-DPAD_ENABLE_STAGE2_MPSS_RECLAIM=0 -DPAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM=0 -DPAD_ENABLE_EXTENDED_RECLAIM_MASK=0）
  */
 #include <assert.h>
 #include <stdint.h>
@@ -323,12 +323,65 @@ int main(void) {
 	PadReclaimScratch scratch;
 	PadReclaimResult res;
 
-	/* 1. 默认关闭零分配（允许 scratch == NULL） */
+	/* 1. 无回收参数默认开启（默认编译启用 8 路 0xff = 65,756 页 + rw=1）与一键关闭校验 */
 	size_t flen = build_test_fdt(fdt, sizeof(fdt), default_fdt_opts());
 	PadReclaimInput in = base_input(fdt, flen, kept, kept_len);
-	assert(pad_reclaim_solve(&in, "-v serial=3", NULL, &res) == PAD_RECLAIM_REASON_OFF);
+	PadReclaimBootPolicy pol;
+	pad_reclaim_parse_boot_args("-v serial=3", &pol);
+	assert(!pol.bad_arg_seen && pol.rw_check);
+	assert(pol.mask == pad_reclaim_build_allowed_mask());
+	pad_reclaim_parse_boot_args("-v serial=3 opd2404-reclaim-rw=0", &pol);
+	assert(!pol.bad_arg_seen && !pol.rw_check);
+	assert(pol.mask == pad_reclaim_build_allowed_mask());
+	pad_reclaim_parse_boot_args("-v opd2404-reclaim-mask=0", &pol);
+	assert(!pol.bad_arg_seen && pol.mask == 0U && !pol.rw_check);
+
+#if PAD_ENABLE_STAGE2_MPSS_RECLAIM && PAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM && PAD_ENABLE_EXTENDED_RECLAIM_MASK
+	assert(pad_reclaim_solve(&in, "-v serial=3", &scratch, &res) == PAD_RECLAIM_REASON_OK);
+	assert(res.requested_mask == 0xFFU);
+	assert(res.reusable_found_mask == 0x7U);
+	assert(res.candidate_count == 8U);
+	assert(res.candidate_bytes == (160ULL + 325ULL + 32ULL + 15ULL + 64ULL + 144ULL) * 1024ULL * 1024ULL +
+	                              0x11C50000ULL + 0x00320000ULL);
+	assert(res.candidate_bytes / PAD_RECLAIM_GRANULE == 65756ULL);
+	for (uint32_t i = 0; i < 8U; i++) {
+		assert(res.candidate_region[i] == (uint8_t)i);
+	}
+	assert(pad_reclaim_solve(&in, "", &scratch, &res) == PAD_RECLAIM_REASON_OK);
+	assert(res.requested_mask == 0xFFU && res.candidate_count == 8U);
+	assert(pad_reclaim_solve(&in, "-v opd2404-reclaim-rw=0", &scratch, &res) == PAD_RECLAIM_REASON_OK);
+	assert(res.requested_mask == 0xFFU && res.candidate_count == 8U);
+#elif !PAD_ENABLE_STAGE2_MPSS_RECLAIM && !PAD_ENABLE_STAGE3_KERNEL_HEAD_RECLAIM && !PAD_ENABLE_EXTENDED_RECLAIM_MASK
+	assert(pad_reclaim_solve(&in, "-v serial=3", &scratch, &res) == PAD_RECLAIM_REASON_OK);
+	assert(res.requested_mask == PAD_RECLAIM_BIT_KERNEL_MID);
+	assert(res.candidate_count == 1U && res.candidate_bytes == 160ULL * 1024ULL * 1024ULL);
+#endif
+
+	/* 显式一键关闭（允许 scratch == NULL，零分配快速返回） */
+	assert(pad_reclaim_solve(&in, "opd2404-reclaim-mask=0", NULL, &res) == PAD_RECLAIM_REASON_OFF);
+	assert(res.candidate_count == 0);
+	assert(pad_reclaim_solve(&in, "opd2404-reclaim-mask=0x00", NULL, &res) == PAD_RECLAIM_REASON_OFF);
+	assert(res.candidate_count == 0);
+	assert(pad_reclaim_solve(&in, "opd2404-reclaim-kernel=0", NULL, &res) == PAD_RECLAIM_REASON_OFF);
 	assert(res.candidate_count == 0);
 	assert(pad_reclaim_solve(&in, "opd2404-reclaim-kernel=0 opd2404-reclaim-mpss=0", NULL, &res) == PAD_RECLAIM_REASON_OFF);
+	assert(res.candidate_count == 0);
+
+	/* 默认开启路径下，硬熔断门禁（PREV / 缺 kept / 非 Direct-UFS / audio-pa / 冲突开关）必须 100% 拦截 */
+	in.used_prev_slot = true;
+	assert(pad_reclaim_solve(&in, "-v serial=3", &scratch, &res) == PAD_RECLAIM_REASON_PREV_SLOT);
+	in.used_prev_slot = false;
+	in.kept_bytes = NULL;
+	in.kept_size = 0;
+	assert(pad_reclaim_solve(&in, "-v serial=3", &scratch, &res) == PAD_RECLAIM_REASON_MISSING_KEPT);
+	in.kept_bytes = kept;
+	in.kept_size = kept_len;
+	in.direct_ufs = false;
+	assert(pad_reclaim_solve(&in, "-v serial=3", &scratch, &res) == PAD_RECLAIM_REASON_NON_DIRECT_UFS);
+	in.direct_ufs = true;
+	assert(pad_reclaim_solve(&in, "-v audio-pa=0xb7000000", &scratch, &res) == PAD_RECLAIM_REASON_UNSAFE_OVERRIDE_ARG);
+	assert(pad_reclaim_solve(&in, "-v opd2404-blackbox-pa=0xac000000", &scratch, &res) == PAD_RECLAIM_REASON_UNSAFE_OVERRIDE_ARG);
+	assert(pad_reclaim_solve(&in, "-v memory-outside=0", &scratch, &res) == PAD_RECLAIM_REASON_CONFLICT_SWITCH);
 
 	/* 2. Stage 1 正常 Direct-UFS 求解 -> 精确 160 MiB [0xAC000000, 0xB6000000) */
 	assert(pad_reclaim_solve(&in, "-v opd2404-reclaim-kernel=1", &scratch, &res) == PAD_RECLAIM_REASON_OK);

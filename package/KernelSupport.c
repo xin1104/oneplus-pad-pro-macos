@@ -846,12 +846,23 @@ opd2404_reclaim_collect_ranges(uint64_t span_low, uint64_t span_high,
     }
 
     const char *args = PE_boot_args();
+    if (!args) {
+        args = "";
+    }
     PadReclaimBootPolicy pol;
     pad_reclaim_parse_boot_args(args, &pol);
 
-    /* 默认关闭快速返回：不映射任何额外物理地址 */
-    if (!pol.bad_arg_seen && pol.mask == 0U) {
+    /* 显式关闭（如 opd2404-reclaim-mask=0）快速返回：不映射任何额外物理地址 */
+    if (pol.bad_arg_seen) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_BAD_BOOT_ARG;
+        return 0;
+    }
+    if (pol.mask == 0U) {
         g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_OFF;
+        return 0;
+    }
+    if (pol.locked_by_build) {
+        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_LOCKED_BY_BUILD;
         return 0;
     }
 
@@ -918,14 +929,6 @@ opd2404_reclaim_collect_ranges(uint64_t span_low, uint64_t span_high,
     bool used_prev = PE_parse_boot_argn("opd2404-prev-slot", &prev_flag, sizeof(prev_flag)) && prev_flag != 0;
 
     /* 前置轻量门控检查（未通过时不映射 FDT） */
-    if (pol.bad_arg_seen) {
-        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_BAD_BOOT_ARG;
-        return 0;
-    }
-    if (pol.locked_by_build) {
-        g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_LOCKED_BY_BUILD;
-        return 0;
-    }
     if (used_prev) {
         g_opd2404_reclaim_result.reason = PAD_RECLAIM_REASON_PREV_SLOT;
         return 0;
