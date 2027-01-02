@@ -58,7 +58,9 @@ APRIORI DXE {
 !if $(PAD_UFS_BOOT) == 0
   INF Binaries/caihong/QcomPkg/Drivers/SdccDxe/SdccDxe.inf
 !endif
+!if $(PAD_OPEN_UFS) == 0
   INF Binaries/caihong/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
+!endif
 
   INF FatPkg/EnhancedFatDxe/Fat.inf
 

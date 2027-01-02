@@ -42,7 +42,11 @@
   INF FatPkg/EnhancedFatDxe/Fat.inf
   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
 
+!if $(PAD_OPEN_UFS) == 1
+  INF caihongPkg/Drivers/PadUfsEspDxe/PadUfsEspDxe.inf
+!else
   INF Binaries/caihong/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
+!endif
   INF Binaries/caihong/QcomPkg/Drivers/CmdDbDxe/CmdDbDxe.inf
   INF Binaries/caihong/QcomPkg/Drivers/PwrUtilsDxe/PwrUtilsDxe.inf
   INF Binaries/caihong/QcomPkg/Drivers/RpmhDxe/RpmhDxe.inf
