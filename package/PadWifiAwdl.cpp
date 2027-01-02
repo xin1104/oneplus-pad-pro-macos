@@ -90,29 +90,35 @@ void postAwdlEvent(void *, uint32_t code, const void *payload, size_t length) {
 using namespace opd2404_awdl;
 constexpr unsigned kQueueSlots = 32;
 constexpr unsigned kFrameBytes = 4096;
+// Bound RX aggregates separately. TX and management frames retain their existing limit.
+constexpr unsigned kRxAggregateBytes = 8192;
 enum class FrameKind : uint8_t { Ethernet, Action, Presence };
-struct Frame {
+template<unsigned Capacity> struct RadioFrame {
     uint64_t ticks;
     uint32_t len, freq;
     int rssi;
     FrameKind kind;
     uint8_t dst[6];
-    uint8_t bytes[kFrameBytes];
+    uint8_t bytes[Capacity];
 };
-struct FrameQueue {
+using Frame = RadioFrame<kFrameBytes>;
+using RxFrame = RadioFrame<kRxAggregateBytes>;
+template<class Item> struct FrameQueue {
     unsigned head, count;
-    Frame slots[kQueueSlots];
-    Frame *reserve() {
+    Item slots[kQueueSlots];
+    Item *reserve() {
         return count == kQueueSlots ? nullptr : &slots[(head + count++) % kQueueSlots];
     }
-    void pop(Frame &out) {
-        memcpy(&out, &slots[head], sizeof(out));
+    void pop(Item &out) {
+        memcpy(&out, &slots[head], offsetof(Item, bytes) + slots[head].len);
         head = (head + 1u) % kQueueSlots;
         --count;
     }
 };
 struct RadioBuffers {
-    FrameQueue rx, tx;
+    FrameQueue<RxFrame> rx;
+    FrameQueue<Frame> tx;
+    RxFrame rxScratch;
     Frame scratch;
     uint8_t raw[kFrameBytes], eth[1518];
     uint8_t queuedTlvs[SHENG_AWDL_MIF_SVC_TLVS_MAX], tlvs[SHENG_AWDL_MIF_SVC_TLVS_MAX];
@@ -529,7 +535,7 @@ void sendSync(uint8_t subtype, uint64_t tsf) {
 
 void receiveFrames(uint64_t now) {
     auto &e = gEngine;
-    Frame &f = gRadio->scratch;
+    RxFrame &f = gRadio->rxScratch;
     for (unsigned i = 0; i < kQueueSlots; ++i) {
         IOSimpleLockLock(gRxLock);
         const bool have = gRadio->rx.count != 0;
@@ -623,14 +629,16 @@ void transmitFrames(uint64_t tsf, uint8_t channel) {
 } // namespace
 
 extern "C" int opd2404_ath12k_awdl_rx(const uint8_t *raw, size_t len, uint32_t freq, int rssi) {
-    if (!started() || !raw || len < 40 || len > kFrameBytes ||
+    if (!started() || !raw || len < 40 || len > kRxAggregateBytes ||
         (raw[1] & 3u) || memcmp(raw + 16, kAwdlBssid, 6)) return 0;
+    const bool aggregate = raw[0] == 0x88 && (raw[24] & 0x80u);
+    if (len > kFrameBytes && !aggregate) return 0;
     const bool action = raw[0] == 0xd0;
     if (action) {
         if (!isAwdlActionBody(raw + 24, static_cast<uint32_t>(len - 24))) return 0;
     } else if (raw[0] != 0x88 && raw[0] != 0x08) return 0;
     IOSimpleLockLock(gRxLock);
-    Frame *f = gRxOpen ? gRadio->rx.reserve() : nullptr;
+    RxFrame *f = gRxOpen ? gRadio->rx.reserve() : nullptr;
     if (f) {
         f->kind = action ? FrameKind::Action : FrameKind::Ethernet;
         f->ticks = counterTicks();
@@ -639,7 +647,11 @@ extern "C" int opd2404_ath12k_awdl_rx(const uint8_t *raw, size_t len, uint32_t f
         f->rssi = rssi;
         memcpy(f->bytes, raw, len);
     }
-    const bool claimed = gRxOpen;
+    const bool claimed = f != nullptr;
+    if (gRxOpen && !claimed) {
+        uint32_t *drops = action ? &gAwdlAfRxDrop : &gAwdlRxDrop;
+        __atomic_add_fetch(drops, 1u, __ATOMIC_RELAXED);
+    }
     IOSimpleLockUnlock(gRxLock);
     return claimed ? 1 : 0;
 }

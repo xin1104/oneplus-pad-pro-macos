@@ -294,7 +294,7 @@
    const bool pending = __atomic_exchange_n(&gJoinPending, false, __ATOMIC_ACQ_REL);
    gUserJoin = true; gLinkSuppressed = true; gAssocResult = kAssocFailed;
    nw_wifi_disconnect();
-@@ -222,68 +418,281 @@
+@@ -222,68 +418,292 @@
    // both BSD and Apple80211 here, before asynchronous firmware teardown completes.
    log(6, "wifi-net: explicit link down");
    post_link_down(false, 0);
@@ -375,6 +375,17 @@
 +  __atomic_store_n(&gScanning, 1u, __ATOMIC_RELEASE);
 +  sheng_wifi_wake();
 +  return 0;
++}
++void start_bg_warmup_scan() {
++  uint32_t fastMhz[SHENG_WIFI_SCAN_FREQUENCIES] = {};
++  size_t fastCount = 0;
++  build_fast_scan_channels(fastMhz, fastCount);
++  if (!start_scan(nullptr, 0, fastCount ? fastMhz : nullptr, fastCount)) {
++    gPlan = {};
++    gPlan.bg_ext = true;
++    gPlan.record = false;
++    gBgExtScan = true;
++  }
 +}
 +void scan_cache_notify(thread_call_param_t, thread_call_param_t) {
 +  WifiOperation guard;
@@ -596,7 +607,7 @@
  void note_frame(const uint8_t *e, size_t n, bool out) {
    Kinds &k = out ? gKindsOut : gKindsIn; const unsigned type = n >= 14 ? (e[12] << 8 | e[13]) : 0; const char *dir = out ? "out" : "in";
    if (type == 0x0806) {
-@@ -293,11 +702,15 @@
+@@ -293,11 +713,15 @@
    if (type == 0x86dd) { k.ip6++; return; }
    if (type != 0x0800 || n < 34) { k.other++; return; }
    k.ip4++; const uint8_t *ip = e + 14; const unsigned ihl = (ip[0] & 15) * 4;
@@ -615,7 +626,7 @@
    static unsigned shown[2]; if (shown[out]++ < 24 && bl >= 240)
      log(6, "wifi-net: dhcp %s type %u xid %02x%02x%02x%02x flags %02x%02x to %02x:%02x:%02x:%02x:%02x:%02x yiaddr %u.%u.%u.%u", dir, msg, b[4], b[5], b[6], b[7], b[10], b[11],
          e[0], e[1], e[2], e[3], e[4], e[5], b[16], b[17], b[18], b[19]);
-@@ -382,15 +795,22 @@
+@@ -382,15 +806,22 @@
  }
  void flush_rx() {
    if (gRxHead) {
@@ -643,7 +654,7 @@
    }
    // The spare packets of a refill (at most 15) wait for the next batch instead of being freed and allocated again around every
    // batch of a few frames. They are parked where the traffic thread finds them: it frees them when a second passes without a batch.
-@@ -415,21 +835,6 @@
+@@ -415,21 +846,6 @@
    if (mbuf_allocpacket(MBUF_DONTWAIT, length, nullptr, &packet)) return nullptr;
    return packet;
  }
@@ -665,7 +676,7 @@
  void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
  #if SHENG_WIFI_ETHERNET
    if (!gIf) gIf = sheng_ethernet_ifnet();
-@@ -464,32 +869,50 @@
+@@ -464,32 +880,50 @@
    const uint8_t *frame = static_cast<const uint8_t *>(mbuf_data(m)); const size_t held = mbuf_len(m);
    note_frame(frame, held, false);
    if (gRxProfile) note_order(frame, held);
@@ -728,7 +739,7 @@
  }
  void if_event_stub(ifnet_t, const struct kev_msg *) {}
  #if SHENG_WIFI_ETHERNET
-@@ -497,10 +920,16 @@
+@@ -497,10 +931,16 @@
  #endif
  
  // ---- Apple80211 ----
@@ -747,7 +758,7 @@
  // The time the network was heard goes out with the record: now on the clock that counts sleep, less the age (WifiScanResult.h).
  void fill_result(scan_result &r, const nw_bss_info &b, uint32_t requestBytes) {
    memset(&r, 0, sizeof r); r.version = 1; fill_channel(r.ch, b.freq_mhz); r.noise_known = 1; r.noise = -95; r.rssi = b.signal_dbm; r.snr = b.signal_dbm + 95;
-@@ -515,10 +944,12 @@
+@@ -515,10 +955,12 @@
    if (rq.req_kernel) { memcpy(reinterpret_cast<void *>(rq.req_data), src, n); return 0; }
    return copyout(src, rq.req_data, n);
  }
@@ -762,7 +773,7 @@
  }
  // The raw bytes, their length in req_len.
  int answer_bytes(apple80211req &rq, const void *src, uint32_t size) {
-@@ -535,7 +966,7 @@
+@@ -535,7 +977,7 @@
    if (rq.req_kernel) { memcpy(dst, reinterpret_cast<const void *>(rq.req_data), n); return 0; }
    return copyin(rq.req_data, dst, n);
  }
@@ -771,7 +782,7 @@
    // Select only an observed wire layout, never infer it from credential contents.
    if (rq.req_len != sizeof(assoc_request) && rq.req_len != sizeof(assoc_request27)) {
      log(4, "wifi-net: unsupported association layout: %u bytes", rq.req_len);
-@@ -545,34 +976,53 @@
+@@ -545,34 +987,53 @@
    int error = copy_in(rq, &wire, sizeof wire);
    if (!error) {
      if (rq.req_len == sizeof(assoc_request27)) {
@@ -838,7 +849,7 @@
    Out *outp = static_cast<Out *>(IOMallocData(sizeof(Out)));
    if (!outp) return ENOMEM;
    memset(outp, 0, sizeof(Out));
-@@ -581,15 +1031,69 @@
+@@ -581,15 +1042,69 @@
    uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
    if (set) {
      switch (type) {
@@ -891,7 +902,7 @@
 +      sheng_wifi_wake();
 +      if (gPower) {
 +        post_driver_available(true, 0);
-+        (void)start_scan();
++        start_bg_warmup_scan();
 +      }
 +      post_power_changed();
 +      return 0;
@@ -909,7 +920,7 @@
        if (type == kScanReq) {
          const uint32_t copied = SHENG_WIFI_SCAN_ONE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
          if (copy_in(rq, out.raw, copied)) return EFAULT;
-@@ -608,100 +1112,331 @@
+@@ -608,100 +1123,331 @@
          const int bad = sheng_wifi_scan_multiple_parse(out.raw, held, names);
          if (!bad) frequencies = sheng_wifi_scan_frequencies(out.raw, held, SHENG_WIFI_SCAN_MULTIPLE_CHANNEL_COUNT, SHENG_WIFI_SCAN_MULTIPLE_CHANNELS, mhz);
          if (bad) return EINVAL;
@@ -924,7 +935,7 @@
        { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
        // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
 -      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
-+      if (scanType == kScanTypeCached && !ssidLength && nw_wifi_bss_count() > 0) { rewind_page(); gResultsShown = 24; return 0; }
++      if (scanType == kScanTypeCached) { rewind_page(); gResultsShown = 24; return 0; }
        // A join under way or a new link keeps the channel: off it the access point's handshake frames and the DHCP answers are missed. On
        // a settled link the scan goes on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the daemon gets the
        // held results.
@@ -1299,7 +1310,7 @@
        gScanCursor++;
      } while (sheng_wifi_held_stale(b.age_ms));
      fill_result(out.res, b, rq.req_len);
-@@ -728,10 +1463,30 @@
+@@ -728,10 +1474,30 @@
      apple80211req *rq = static_cast<apple80211req *>(data);
      if (ifp != kKernelRequest) rq->req_kernel = 0;   // the caller of an ioctl owns those bytes
      const uint32_t len = rq->req_len; const int32_t val = rq->req_val;
@@ -1332,7 +1343,7 @@
      const bool joinState = type == kAssociate || type == kAssociateResult || type == kAuthType || type == kState || type == kDisassociate;
      if (joinState) {
        nw_wifi_status current; visible_status(current);
-@@ -745,7 +1500,10 @@
+@@ -745,7 +1511,10 @@
    }
    case SIOCGIFMEDIA: {
      struct ifmediareq *m = static_cast<struct ifmediareq *>(data);
@@ -1344,7 +1355,7 @@
      // the framework lists wireless interfaces by this media type
      m->ifm_current = IFM_IEEE80211 | IFM_AUTO; m->ifm_mask = 0; m->ifm_status = IFM_AVALID | (st.state == NW_STA_UP ? IFM_ACTIVE : 0);
      m->ifm_active = IFM_IEEE80211 | IFM_AUTO; m->ifm_count = 1;
-@@ -839,6 +1597,21 @@
+@@ -839,6 +1608,21 @@
  #endif  // !SHENG_WIFI_ETHERNET
  namespace {
  
@@ -1366,7 +1377,7 @@
  // en0's IPv4 addresses and packet counts, for the log.
  void log_traffic() {
    if (!gIf) return;
-@@ -936,7 +1709,10 @@
+@@ -936,7 +1720,10 @@
  void trafficLog(void *, wait_result_t) {
    uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics);
    for (unsigned second = 1;; ++second) {
@@ -1378,7 +1389,7 @@
      age_rx_spares();
  #if SHENG_WIFI_ETHERNET
      if (!gIf) { gIf = sheng_ethernet_ifnet(); if (!gIf) continue; }
-@@ -949,6 +1725,8 @@
+@@ -949,6 +1736,8 @@
            static_cast<unsigned long long>(control.accepted), static_cast<unsigned long long>(control.dispatched), control.last_operation, control.last_status);
      }
      if (st.state != NW_STA_UP) continue;
@@ -1387,7 +1398,7 @@
      check_input(); if (second % 10 == 0) log_traffic();
    }
  }
-@@ -963,6 +1741,7 @@
+@@ -963,6 +1752,7 @@
      while (i < length && file[i] != '\n') ++i; ++i; o = 0;
      while (i < length && file[i] != '\n' && o < 64) psk[o++] = static_cast<char>(file[i++]); }
    const bool hasPsk = psk[0] != 0; const size_t sl = strlen(ssid), pl = strlen(psk);
@@ -1395,7 +1406,7 @@
    uint32_t mode = 0; PE_parse_boot_argn("wifi-aj", &mode, sizeof mode);
    const bool keep = mode == 2;
    gKeepJoin = keep;
-@@ -970,6 +1749,8 @@
+@@ -970,6 +1760,8 @@
    for (unsigned round = 0; round < 40; ++round) {
      IOSleep(3000);
      log_busy();
@@ -1404,7 +1415,7 @@
      // wifi-aj=2 keeps joining beside the wireless daemon: an unattended run needs the network before that daemon can join one.
      if (gUserJoin && !keep) { log(6, "wifi-net: auto join stops: the wireless daemon took over"); break; }
      nw_wifi_status st; nw_wifi_status_get(&st);
-@@ -980,7 +1761,7 @@
+@@ -980,7 +1772,7 @@
        if (!nw_wifi_bss_get(i, &b) && b.ssid_len == sl && !memcmp(b.ssid, ssid, sl)) { found = true; break; }
      log(6, "wifi-net: auto join round %u: %d networks seen, wanted one %s", round, nw_wifi_bss_count(), found ? "found" : "not found");
      if (found) { gKeyed = hasPsk; const int r = nw_wifi_connect(reinterpret_cast<const uint8_t *>(ssid), sl, nullptr, hasPsk ? psk : nullptr, hasPsk ? pl : 0); log(6, "wifi-net: auto join requested: %d", r); }
@@ -1413,7 +1424,7 @@
    }
    memset(psk, 0, sizeof psk);
    thread_terminate(current_thread());
-@@ -1011,14 +1792,22 @@
+@@ -1011,14 +1803,22 @@
  extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
    if (gIf) return;
  #if SHENG_WIFI_ETHERNET
@@ -1440,7 +1451,7 @@
    // Its interface hands the wireless framework's Apple80211 requests to the same handler as the module's own interface elsewhere.
    int (*const request)(unsigned long, void *) = [](unsigned long cmd, void *data) -> int { return if_ioctl(nullptr, cmd, data); };
    // The same request from the interface's user client: the 40-byte request and its data in a kernel buffer of `capacity` bytes.
-@@ -1032,14 +1821,40 @@
+@@ -1032,14 +1832,40 @@
      static_cast<apple80211req *>(req)->req_val = rq.req_val; static_cast<apple80211req *>(req)->req_len = rq.req_len;
      return e;
    };
@@ -1472,7 +1483,7 @@
 +    __atomic_store_n(&gWifiNetReady, 1, __ATOMIC_RELEASE);
 +    post_driver_available(true, 0);
 +    post_power_changed();
-+    if (gPower) (void)start_scan();
++    if (gPower) start_bg_warmup_scan();
 +    if (!gHelperThreadsStarted) {
 +      gHelperThreadsStarted = true;
 +      uint32_t aj = 0; PE_parse_boot_argn("wifi-aj", &aj, sizeof aj);
@@ -1486,7 +1497,7 @@
    log(6, "wifi-net: carried by en0 (ShengEthernet), hardware address %02x:%02x:%02x:%02x:%02x:%02x, ifnet %s", mac[0], mac[1], mac[2], mac[3],
        mac[4], mac[5], gIf ? "attached" : "not yet named");
  #else
-@@ -1059,6 +1874,7 @@
+@@ -1059,6 +1885,7 @@
    // A driver of its own interface attaches the packet filter itself: the DHCP client sends through it while the interface has no address.
    e = bpf_attach(ifp, DLT_EN10MB, 14, nullptr, nullptr); if (e) log(3, "wifi-net: packet filter attach failed: %d", e);
    gIf = ifp; ifnet_set_flags(ifp, IFF_UP, IFF_UP);
@@ -1494,7 +1505,7 @@
    nw_wifi_set_events(&gEvents);
    publish_registry("en0");
    // Unattended test credentials are used only with an explicit opt-in.
-@@ -1069,3 +1885,283 @@
+@@ -1069,3 +1896,283 @@
        ifnet_capabilities_enabled(ifp));
  #endif
  }
@@ -1592,7 +1603,7 @@
 +  post_power_changed();
 +  // The bounded recovery worker owns directed probes across client changes.
 +  if (!gSavedSession.valid || __atomic_load_n(&gWakeFallbackCancelled, __ATOMIC_ACQUIRE))
-+    (void)start_scan();
++    start_bg_warmup_scan();
 +}
 +static const char opd2404_net_abi[] __attribute__((used)) = "opd2404-wifi-v3-net";
 +extern "C" void opd2404_wifi_net_service(void) {

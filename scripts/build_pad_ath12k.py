@@ -183,6 +183,15 @@ ps_down = "\n\tarvif->is_up = false;\n"
 mac_source = replace_once(mac_source, ps_down, ps_down +
                           "\tif (arvif->ahvif->vdev_type == WMI_VDEV_TYPE_STA)\n"
                           "\t\topd2404_record_ps(false, false, 0);\n")
+# Defer firmware 11D offload scan by 5 s on fresh radio bring-up so the first
+# cold-boot / cold-wake AUTO-JOIN scan (e.g. single-channel 5g44/20) finishes
+# immediately (~150 ms) instead of queuing behind a ~7 s full-band 11D scan.
+# If still unassociated after 5 s, 11D runs normally to learn the country code.
+mac_source = replace_once(
+    mac_source,
+    "\targ.vdev_id = vdev_id;\n\targ.start_interval_msec = 0;\n\targ.scan_period_msec = ATH12K_SCAN_11D_INTERVAL;",
+    "\targ.vdev_id = vdev_id;\n\targ.start_interval_msec = 5000;\n\targ.scan_period_msec = ATH12K_SCAN_11D_INTERVAL;",
+)
 ps_param_err = (
     '\t\t\tath12k_warn(ar->ab, "failed to set inactivity time for vdev %d: %i\\n",\n'
     "\t\t\t\t    arvif->vdev_id, ret);\n"
@@ -697,6 +706,25 @@ wmi = replace_once(
 )
 wmi = replace_once(wmi, "memcpy(&cmd->new_alpha2, &arg->alpha2, sizeof(arg->alpha2));",
                    """cmd->new_alpha2 = cpu_to_le32((u32)arg->alpha2[0] | ((u32)arg->alpha2[1] << 8));""")
+# Upstream ath12k_wmi_send_scan_start_cmd() sets arg->scan_priority but omits
+# cmd->scan_priority, leaving it 0 (WMI_SCAN_PRIORITY_VERY_LOW) on the wire so
+# firmware 11D scans starve host scans for ~7 s. Program cmd->scan_priority and
+# keep MEDIUM priority while 11D is preparing or running.
+wmi = replace_once(
+    wmi,
+    "\tif (ar->state_11d == ATH12K_11D_PREPARING)\n"
+    "\t\targ->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;\n"
+    "\telse\n"
+    "\t\targ->scan_priority = WMI_SCAN_PRIORITY_LOW;\n"
+    "\tcmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);",
+    "\tif (ar->state_11d == ATH12K_11D_PREPARING ||\n"
+    "\t    ar->state_11d == ATH12K_11D_RUNNING)\n"
+    "\t\targ->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;\n"
+    "\telse\n"
+    "\t\targ->scan_priority = WMI_SCAN_PRIORITY_LOW;\n"
+    "\tcmd->scan_priority = cpu_to_le32(arg->scan_priority);\n"
+    "\tcmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);",
+)
 if "ath12k_wmi_cmd_send(wmi, skb, WMI_SET_CURRENT_COUNTRY_CMDID)" not in wmi:
     raise SystemExit("Review WCN7850 current-country command")
 
@@ -945,7 +973,9 @@ int opd2404_wifi_set_country(const char cc[2]) {
   __atomic_store_n(&opd2404_country_requested, country, __ATOMIC_RELEASE);
   __atomic_store_n(&opd2404_country_pending, country, __ATOMIC_RELEASE);
   return 0;
-}"""
+}
+#include "PadWifiWowBridge.inc"
+"""
 old_link_state_head = "void nw_wifi_link_state(char *text, int size) {"
 new_link_state_head = r"""
 #include "nw_cfg80211_control.h"
@@ -1154,6 +1184,8 @@ board_symbols = (
     '_opd2404_wifi_observe_requests', '_opd2404_wifi_control_ready', '_opd2404_wifi_adopt_control',
     '_opd2404_wifi_observe_output', '_opd2404_wifi_clear_cache', '_opd2404_wifi_bss_page',
     '_opd2404_wifi_phy_reset', '_opd2404_wifi_country',
+    '_opd2404_wifi_wow_fw_probe', '_opd2404_wifi_wow_suspend', '_opd2404_wifi_wow_resume',
+    '_opd2404_wifi_wow_isolate_ep',
 )
 source = replace_once(source, "keep.add('_nw_wifi_set_platform')", f"keep.update({board_symbols!r})")
 os.environ.update(UNIXNU_XNU_ARCH="arm64e", UNIXNU_IOS_VERSION="27.0", UNIXNU_TOOLCHAIN=str(prefix))

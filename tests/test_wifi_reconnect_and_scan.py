@@ -402,6 +402,50 @@ int main() {
             )
             subprocess.run([str(exe)], check=True)
 
+    def test_cached_scan_never_blocks_live_scan_and_warmup_is_preemptible(self):
+        wn = (ROOT / "patches/wifi/WifiNet.patch").read_text(encoding="utf-8")
+        # cacheOnly=1 (APPLE80211_SCAN_TYPE_FAST / kScanTypeCached) 即使缓存为空也绝不能落入空中实扫，
+        # 否则会阻塞 airportd 紧随其后的单信道极速扫描并返回连续 EBUSY。
+        self.assertIn(
+            "+      if (scanType == kScanTypeCached) { rewind_page(); gResultsShown = 24; return 0; }",
+            wn,
+        )
+        self.assertNotIn("scanType == kScanTypeCached && !ssidLength && nw_wifi_bss_count() > 0", wn)
+
+        # 驱动自发预热扫描（kPower ON / boot attach / did_wake）必须走可抢占后台快扫，
+        # 设 gBgExtScan=true 且 gPlan.record=false，不阻塞前台扫描也不误标全频段新鲜。
+        self.assertIn("void start_bg_warmup_scan()", wn)
+        self.assertIn("gPlan.bg_ext = true;\n+    gPlan.record = false;\n+    gBgExtScan = true;", wn)
+        self.assertEqual(wn.count("start_bg_warmup_scan();"), 3)
+        # 除 wifi-aj 自动测试线程外，不再存在裸的无参 (void)start_scan() 调用。
+        self.assertEqual(wn.count("(void)start_scan();"), 1)
+        # 临时 f9-diag 诊断日志不得残留在发布补丁中。
+        self.assertNotIn("wifi-net: scan diag", wn)
+        ctrl = (ROOT / "patches/wifi/nw_cfg80211_control.patch").read_text(encoding="utf-8")
+        self.assertNotIn("wifi: cfg80211 scan ck=", ctrl)
+
+    def test_f9_cold_wake_supplicant_hold_and_ath12k_11d_scan_priority(self):
+        # Stage 2: 唤醒期间在 g_hw 未就绪时保持控制通道挂起，避免 supplicant
+        # 收到 NW_CONTROL_NOT_READY 退出并触发 launchd 1s ThrottleInterval；
+        # 释放挂起时立即 poll 控制队列，且 runtime 未连上 supplicant 时以 25ms 轮询。
+        restart = (ROOT / "patches/wifi/module/40-restart.patch").read_text(encoding="utf-8")
+        self.assertIn("static bool driver_control_held(void) {\n+  return !g_hw || driver_restarting();\n+}", restart)
+        self.assertIn("nw_wifi_hold_while(driver_control_held);", restart)
+        self.assertIn("nw_wifi_control_poll();", restart)
+
+        runtime = (ROOT / "package/PadWifiRuntime.cpp").read_text(encoding="utf-8")
+        self.assertIn("nextControlCheck = nowSnap + (session ? 500u : 25u);", runtime)
+        self.assertIn("nextControlKick = nowSnap + 500u;", runtime)
+        self.assertIn("if (published && !controlSession && !restartSince && maxMs > 25u) maxMs = 25u;", runtime)
+
+        # Stage 3: 修复上游 ath12k_wmi_send_scan_start_cmd 漏写 cmd->scan_priority 的 bug，
+        # 并在 11D 准备/运行期保持 MEDIUM 优先级，同时将首次 11D 扫描推迟 5000ms，
+        # 避免冷启/冷唤醒首个单信道 AUTO-JOIN 扫描被 ~7s 全频段 11D 扫描饿死。
+        ath = (ROOT / "scripts/build_pad_ath12k.py").read_text(encoding="utf-8")
+        self.assertIn("arg.start_interval_msec = 5000;", ath)
+        self.assertIn("ar->state_11d == ATH12K_11D_RUNNING", ath)
+        self.assertIn("cmd->scan_priority = cpu_to_le32(arg->scan_priority);", ath)
+
 
 if __name__ == "__main__":
     unittest.main()

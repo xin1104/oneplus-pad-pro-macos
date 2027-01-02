@@ -3,6 +3,7 @@
 #include "PadPlatformLock.h"
 #endif
 #include "PadWifiSleep.h"
+#include "PadWifiWow.h"
 struct PadWifiRail { const char *name; uint32_t millivolts; };
 struct PadWifiPhyWord { uint32_t offset, value, delay; };
 #include "PadWifiProfile.inc"
@@ -302,10 +303,31 @@ extern "C" unsigned opd2404_wifi_power_report(char *text, size_t room)
     return used;
 }
 
+extern "C" int get_preemption_level(void);
+
 namespace {
 struct PadWifiSuspendCtx {
     uintptr_t bases[7];
 };
+static volatile uintptr_t gWifiGccBase = 0;
+
+static uintptr_t padWifiEnsureGccBase(bool allowMap)
+{
+    uintptr_t base = __atomic_load_n(&gWifiGccBase, __ATOMIC_ACQUIRE);
+    if (base || !allowMap) return base;
+    if (!ml_get_interrupts_enabled() || ml_at_interrupt_context() || get_preemption_level() != 0) return 0;
+    auto gcc = padMapA750Mmio(0x00100000, 0x70000, true);
+    if (!gcc) return 0;
+    base = gcc->getVirtualAddress();
+    uintptr_t expected = 0;
+    if (__atomic_compare_exchange_n(&gWifiGccBase, &expected, base, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        gcc->retain();
+        return base;
+    }
+    return expected;
+}
+
 static uint32_t padWifiSuspendRead(void *raw, int space, uint32_t offset)
 {
     auto *ctx = static_cast<PadWifiSuspendCtx *>(raw);
@@ -323,42 +345,69 @@ static void padWifiSuspendSleep(void *, uint32_t ms)
 {
     if (ms) IOSleep(ms);
 }
+
+static const opd2404_wifi_pci_hw_ops kPadWifiHwOps = {
+    padWifiSuspendRead,
+    padWifiSuspendWrite,
+    padWifiSuspendSleep,
+};
+
+enum PadWifiMmioMask : uint32_t {
+    kWifiMapCfg    = 1u << kOpdWifiMmioCfg,
+    kWifiMapDbi    = 1u << kOpdWifiMmioDbi,
+    kWifiMapParf   = 1u << kOpdWifiMmioParf,
+    kWifiMapGcc    = 1u << kOpdWifiMmioGcc,
+    kWifiMapRef    = 1u << kOpdWifiMmioRef,
+    kWifiMapWlanEn = 1u << kOpdWifiMmioWlanEn,
+    kWifiMapPerst  = 1u << kOpdWifiMmioPerst,
+};
+
+struct PadWifiMmioBundle {
+    OSSharedPtr<IOMemoryMap> cfg, dbi, parf, ref, gpio, pins;
+    PadWifiSuspendCtx ctx{};
+
+    bool map(uint32_t requiredMask, uint32_t optionalMask = 0u)
+    {
+        const uint32_t want = requiredMask | optionalMask;
+        if (want & kWifiMapGcc) {
+            ctx.bases[kOpdWifiMmioGcc] = padWifiEnsureGccBase(true);
+            if ((requiredMask & kWifiMapGcc) && !ctx.bases[kOpdWifiMmioGcc]) return false;
+        }
+        auto mapOne = [&](uint32_t bit, int space, uint64_t phys, uint64_t len,
+                          OSSharedPtr<IOMemoryMap> &slot) -> bool {
+            if (!(want & bit)) return true;
+            slot = padMapA750Mmio(phys, len, true);
+            if (!slot) return !(requiredMask & bit);
+            ctx.bases[space] = slot->getVirtualAddress();
+            return true;
+        };
+        return mapOne(kWifiMapCfg, kOpdWifiMmioCfg, 0x60100000, 0x1000, cfg) &&
+               mapOne(kWifiMapDbi, kOpdWifiMmioDbi, 0x60000000, 0x1000, dbi) &&
+               mapOne(kWifiMapParf, kOpdWifiMmioParf, 0x01c00000, 0x3000, parf) &&
+               mapOne(kWifiMapRef, kOpdWifiMmioRef, 0x01ff1000, 0x1000, ref) &&
+               mapOne(kWifiMapWlanEn, kOpdWifiMmioWlanEn, 0x0f110000, 0x1000, gpio) &&
+               mapOne(kWifiMapPerst, kOpdWifiMmioPerst, 0x0f15e000, 0x3000, pins);
+    }
+};
 } // namespace
 
 extern "C" bool opd2404_wifi_suspend_pci(void)
 {
-    auto cfg  = padMapA750Mmio(0x60100000, 0x1000, true);
-    auto dbi  = padMapA750Mmio(0x60000000, 0x1000, true);
-    auto parf = padMapA750Mmio(0x01c00000, 0x3000, true);
-    auto gcc  = padMapA750Mmio(0x00100000, 0x70000, true);
-    auto ref  = padMapA750Mmio(0x01ff1000, 0x1000, true);
-    auto gpio = padMapA750Mmio(0x0f110000, 0x1000, true);
-    auto pins = padMapA750Mmio(0x0f15e000, 0x3000, true);
-    if (!gcc || !ref || !gpio || !pins || !parf || !dbi) return false;
+    PadWifiMmioBundle mmio;
+    if (!mmio.map(kWifiMapGcc | kWifiMapRef | kWifiMapWlanEn | kWifiMapPerst | kWifiMapParf | kWifiMapDbi,
+                  kWifiMapCfg)) {
+        return false;
+    }
 
-    PadWifiSuspendCtx ctx{};
-    ctx.bases[kOpdWifiMmioCfg]    = cfg ? cfg->getVirtualAddress() : 0;
-    ctx.bases[kOpdWifiMmioDbi]    = dbi->getVirtualAddress();
-    ctx.bases[kOpdWifiMmioParf]   = parf->getVirtualAddress();
-    ctx.bases[kOpdWifiMmioGcc]    = gcc->getVirtualAddress();
-    ctx.bases[kOpdWifiMmioRef]    = ref->getVirtualAddress();
-    ctx.bases[kOpdWifiMmioWlanEn] = gpio->getVirtualAddress();
-    ctx.bases[kOpdWifiMmioPerst]  = pins->getVirtualAddress();
-
-    static const opd2404_wifi_pci_hw_ops ops = {
-        padWifiSuspendRead,
-        padWifiSuspendWrite,
-        padWifiSuspendSleep,
-    };
-    const uint32_t liveCore = read32(ctx.bases[kOpdWifiMmioGcc], OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
-    const uint32_t liveDbg = ((liveCore != UINT32_MAX) && (liveCore & (1u << 31)))
-        ? read32(ctx.bases[kOpdWifiMmioDbi], OPD2404_WIFI_DBI_PORT_DEBUG0_OFF)
+    const bool mmioReady = opd2404_wifi_pcie_mmio_ready(&kPadWifiHwOps, &mmio.ctx);
+    const uint32_t liveDbg = mmioReady
+        ? read32(mmio.ctx.bases[kOpdWifiMmioDbi], OPD2404_WIFI_DBI_PORT_DEBUG0_OFF)
         : 0u;
-    const bool endpointLive = (padWifiPower.step >= 10 && cfg != nullptr &&
+    const bool endpointLive = (mmioReady && padWifiPower.step >= 10 && mmio.cfg != nullptr &&
                                liveDbg != UINT32_MAX && (liveDbg & 0x3fu) == 0x11u);
-    const bool ok = opd2404_wifi_pci_suspend_sequence(&ops, &ctx, endpointLive);
-    padWifiPower.core = read32(ctx.bases[kOpdWifiMmioGcc], OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
-    padWifiPower.domain = read32(ctx.bases[kOpdWifiMmioGcc], OPD2404_WIFI_GCC_PHY_GDSC_OFF);
+    const bool ok = opd2404_wifi_pci_suspend_sequence(&kPadWifiHwOps, &mmio.ctx, endpointLive);
+    padWifiPower.core = read32(mmio.ctx.bases[kOpdWifiMmioGcc], OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
+    padWifiPower.domain = read32(mmio.ctx.bases[kOpdWifiMmioGcc], OPD2404_WIFI_GCC_PHY_GDSC_OFF);
     // Once reset has been asserted, a retry must not access endpoint config.
     padWifiPower.ltssm = 0;
     if (ok) {
@@ -369,6 +418,77 @@ extern "C" bool opd2404_wifi_suspend_pci(void)
     IOLog("OPD2404 WiFi suspend: ok=%d suspends=%u gdsc=%08x,%08x\n",
           ok ? 1 : 0, padWifiPower.suspends, padWifiPower.core, padWifiPower.domain);
     return ok;
+}
+
+extern "C" bool opd2404_wifi_pcie_mmio_active(void)
+{
+    const uintptr_t gccBase = padWifiEnsureGccBase(true);
+    if (!gccBase) return false;
+    PadWifiSuspendCtx ctx{};
+    ctx.bases[kOpdWifiMmioGcc] = gccBase;
+    return opd2404_wifi_pcie_mmio_ready(&kPadWifiHwOps, &ctx);
+}
+
+extern "C" bool opd2404_wifi_wow_probe_pcie(struct opd2404_wifi_wow_pcie_probe *out)
+{
+    if (!out) return false;
+    PadWifiMmioBundle mmio;
+    if (!mmio.map(kWifiMapGcc | kWifiMapPerst | kWifiMapParf | kWifiMapDbi, kWifiMapCfg)) {
+        return false;
+    }
+    return opd2404_wifi_wow_probe_pcie_seq(&kPadWifiHwOps, &mmio.ctx, out);
+}
+
+extern "C" bool opd2404_wifi_keeplink_suspend_hw(
+    bool enter_d3hot, bool enable_aspm_l1,
+    struct opd2404_wifi_keeplink_pci_state *saved)
+{
+    if (!saved) return false;
+    PadWifiMmioBundle mmio;
+    if (!mmio.map(kWifiMapCfg | kWifiMapDbi | kWifiMapParf | kWifiMapGcc)) {
+        return false;
+    }
+    const bool ok = opd2404_wifi_keeplink_pci_suspend(
+        &kPadWifiHwOps, &mmio.ctx, enter_d3hot, enable_aspm_l1, saved);
+    IOLog("OPD2404 WiFi keep-link suspend: ok=%d d3=%d l1=%d\n",
+          ok ? 1 : 0, saved->entered_d3hot ? 1 : 0, saved->enabled_aspm_l1 ? 1 : 0);
+    return ok;
+}
+
+extern "C" bool opd2404_wifi_keeplink_resume_hw(
+    const struct opd2404_wifi_keeplink_pci_state *saved)
+{
+    if (!saved || !saved->valid) return false;
+    PadWifiMmioBundle mmio;
+    if (!mmio.map(kWifiMapCfg | kWifiMapDbi | kWifiMapParf | kWifiMapGcc)) {
+        return false;
+    }
+    const bool ok = opd2404_wifi_keeplink_pci_resume(&kPadWifiHwOps, &mmio.ctx, saved);
+    IOLog("OPD2404 WiFi keep-link resume: ok=%d d3=%d l1=%d\n",
+          ok ? 1 : 0, saved->entered_d3hot ? 1 : 0, saved->enabled_aspm_l1 ? 1 : 0);
+    return ok;
+}
+
+extern "C" bool opd2404_wifi_keeplink_ensure_d0_hw(
+    const struct opd2404_wifi_keeplink_pci_state *saved)
+{
+    PadWifiMmioBundle mmio;
+    if (!mmio.map(kWifiMapCfg | kWifiMapDbi | kWifiMapParf | kWifiMapGcc)) {
+        return false;
+    }
+    const bool ok = opd2404_wifi_keeplink_pci_ensure_d0(&kPadWifiHwOps, &mmio.ctx, saved);
+    IOLog("OPD2404 WiFi keep-link ensure-D0: ok=%d d3w=%d d3=%d\n",
+          ok ? 1 : 0, (saved && saved->d3hot_written) ? 1 : 0,
+          (saved && saved->entered_d3hot) ? 1 : 0);
+    return ok;
+}
+
+extern "C" bool opd2404_wifi_wow_gpio96_is_high(void)
+{
+    PadWifiMmioBundle mmio;
+    if (!mmio.map(kWifiMapPerst)) return false;
+    const uint32_t io = read32(mmio.ctx.bases[kOpdWifiMmioPerst], OPD2404_WIFI_WOW_GPIO96_IO_OFF);
+    return io != UINT32_MAX && (io & 1u) != 0u;
 }
 
 extern "C" bool opd2404_wifi_retrain_pci(void)
