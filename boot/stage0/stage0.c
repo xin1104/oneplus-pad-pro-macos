@@ -104,6 +104,8 @@ static inline void cache_clean_inval(stage0_u64 base, stage0_u64 bytes)
 	stage0_mb();
 }
 
+#include "stage0_menu.h"
+
 static stage0_u64 read_ticks(void)
 {
 	stage0_u64 t;
@@ -330,14 +332,125 @@ static int check_el1_mmu_off(void)
 	return (sctlr & 1ULL) == 0ULL;
 }
 
+static int stage0_run_menu(const struct stage0_meta *m, int pon, int gpio, int sdam,
+	unsigned initial_keys, int start_paused)
+{
+	unsigned sel = S0_CHOICE_MACOS;
+	unsigned sec_left = S0_MENU_TIMEOUT;
+	int countdown = start_paused ? 0 : 1;
+	unsigned all_keys = STAGE0_KEY_VOL_UP | STAGE0_KEY_VOL_DOWN | STAGE0_KEY_POWER;
+	unsigned held = initial_keys & all_keys;
+	unsigned armed = (~held) & all_keys;
+	stage0_u64 freq = 0ULL;
+	stage0_u64 next_tick = 0ULL;
+
+	if (!m->splash_base || m->splash_size < S0_FB_MIN_BYTES)
+		return S0_CHOICE_MACOS;
+
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	s0_menu_draw_all(m->splash_base, sel, sec_left, countdown);
+	next_tick = read_ticks() + freq;
+
+	for (;;) {
+		unsigned k1 = sample_keys(m, pon, gpio) & all_keys;
+		unsigned stable = k1;
+		unsigned triggered;
+
+		if (k1 != held) {
+			unsigned k2;
+			wait_us(15000u);
+			k2 = sample_keys(m, pon, gpio) & all_keys;
+			stable = (held & (k1 ^ k2)) | (k1 & k2);
+		}
+		armed |= (~stable) & all_keys;
+		triggered = stable & (~held) & armed;
+		held = stable;
+
+		if (triggered & STAGE0_KEY_VOL_UP) {
+			unsigned old = sel;
+			armed &= ~STAGE0_KEY_VOL_UP;
+			sel = (sel == 0u) ? (S0_MENU_COUNT - 1u) : (sel - 1u);
+			s0_update_slot_border(m->splash_base, old, 0);
+			s0_update_slot_border(m->splash_base, sel, 1);
+			if (countdown) {
+				countdown = 0;
+				s0_draw_countdown(m->splash_base, 0u, 0);
+			}
+		} else if (triggered & STAGE0_KEY_VOL_DOWN) {
+			unsigned old = sel;
+			armed &= ~STAGE0_KEY_VOL_DOWN;
+			sel = (sel + 1u >= S0_MENU_COUNT) ? 0u : (sel + 1u);
+			s0_update_slot_border(m->splash_base, old, 0);
+			s0_update_slot_border(m->splash_base, sel, 1);
+			if (countdown) {
+				countdown = 0;
+				s0_draw_countdown(m->splash_base, 0u, 0);
+			}
+		} else if (triggered & STAGE0_KEY_POWER) {
+			armed &= ~STAGE0_KEY_POWER;
+			if (sel == S0_CHOICE_MACOS) {
+				s0_draw_status(m->splash_base, S0_SYM(s0_str_go_mac), S0_COL_MACOS);
+				return S0_CHOICE_MACOS;
+			}
+			if (sel == S0_CHOICE_ANDROID) {
+				s0_draw_status(m->splash_base, S0_SYM(s0_str_go_and), S0_COL_ANDROID);
+				return S0_CHOICE_ANDROID;
+			}
+			if (sel == S0_CHOICE_FASTBOOT) {
+				if (sdam >= 0 && !spmi_write8(m, sdam, S0_SDAM_REBOOT_REASON, S0_REBOOT_MODE_BOOTLDR)) {
+					s0_draw_status(m->splash_base, S0_SYM(s0_str_go_fb), S0_COL_FASTBOOT);
+					wait_us(200000u);
+					s0_psci_call(S0_PSCI_SYSTEM_RESET);
+					s0_draw_status(m->splash_base, S0_SYM(s0_str_err_psci), S0_COL_POWEROFF);
+				} else {
+					s0_draw_status(m->splash_base, S0_SYM(s0_str_err_sdam), S0_COL_POWEROFF);
+				}
+			} else if (sel == S0_CHOICE_RECOVERY) {
+				if (sdam >= 0 && !spmi_write8(m, sdam, S0_SDAM_REBOOT_REASON, S0_REBOOT_MODE_RECOVERY)) {
+					s0_draw_status(m->splash_base, S0_SYM(s0_str_go_rec), S0_COL_RECOVERY);
+					wait_us(200000u);
+					s0_psci_call(S0_PSCI_SYSTEM_RESET);
+					s0_draw_status(m->splash_base, S0_SYM(s0_str_err_psci), S0_COL_POWEROFF);
+				} else {
+					s0_draw_status(m->splash_base, S0_SYM(s0_str_err_sdam), S0_COL_POWEROFF);
+				}
+			} else if (sel == S0_CHOICE_POWEROFF) {
+				s0_draw_status(m->splash_base, S0_SYM(s0_str_go_off), S0_COL_POWEROFF);
+				wait_us(200000u);
+				s0_psci_call(S0_PSCI_SYSTEM_OFF);
+				s0_draw_status(m->splash_base, S0_SYM(s0_str_err_psci), S0_COL_POWEROFF);
+			}
+			countdown = 0;
+		}
+
+		if (countdown && freq) {
+			stage0_u64 now = read_ticks();
+			if (now >= next_tick) {
+				if (sec_left <= 1u) {
+					s0_draw_countdown(m->splash_base, 0u, 1);
+					s0_draw_status(m->splash_base, S0_SYM(s0_str_go_mac), S0_COL_MACOS);
+					return S0_CHOICE_MACOS;
+				}
+				sec_left -= 1u;
+				next_tick = now + freq;
+				s0_draw_countdown(m->splash_base, sec_left, 1);
+			}
+		}
+		wait_us(20000u);
+	}
+}
+
 static __attribute__((used, noinline)) int stage0_main(const void *fdt, const struct stage0_meta *m)
 {
 	struct stage0_in in;
 	struct stage0_out out;
 	struct s0_sdam_ctx sdam_ctx;
 	struct stage0_sdam_io sdam_io;
+	int pon = -1;
+	int gpio = -1;
 	int sdam = -1;
 	int clear_ok = 0;
+	int show_menu = 0;
 	stage0_u32 hf_flags;
 
 	in.can_run = check_el1_mmu_off();
@@ -362,8 +475,8 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 	}
 	if (in.can_run && !(in.boot_mode != STAGE0_MODE_NORMAL && in.have_android)) {
 		if (spmi_ready(m)) {
-			int pon = spmi_find(m, m->pon_ppid);
-			int gpio = spmi_find(m, m->gpio_ppid);
+			pon = spmi_find(m, m->pon_ppid);
+			gpio = spmi_find(m, m->gpio_ppid);
 
 			sdam = spmi_find_ee0(m, m->sdam_ppid);
 			sdam_ctx.apid = sdam;
@@ -373,10 +486,31 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 		}
 	}
 
+	/* Early graphical boot menu on normal boot (bypass on Android charger/recovery,
+	 * one-shot OS/fastboot requests from PadCompanion, or Vol-Down emergency bypass). */
+	if (in.can_run && in.have_uefi && in.boot_mode == STAGE0_MODE_NORMAL &&
+	    in.request_target == STAGE0_ID_NONE &&
+	    !(in.keys & STAGE0_KEY_VOL_DOWN)) {
+		show_menu = 1;
+		int start_paused = (in.keys & STAGE0_KEY_VOL_UP) ? 1 : 0;
+		int choice = stage0_run_menu(m, pon, gpio, sdam, in.keys, start_paused);
+		if (choice == S0_CHOICE_ANDROID && in.have_android) {
+			return 0;
+		}
+		/* Clear volume key hold bits so UniXNU doesn't pause a second time after
+		 * the user already confirmed macOS in Stage 0. */
+		in.keys &= ~STAGE0_KEY_VOL_MASK;
+	}
+
 	stage0_decide(&in, &out);
+	if (show_menu && out.dest == STAGE0_DEST_UEFI && out.target == STAGE0_ID_MENU) {
+		out.target = STAGE0_ID_NONE;
+	}
 	if (out.clear_request && sdam >= 0 && m->sdam_offset)
 		clear_ok = stage0_sdam_request_clear(&sdam_io);
 	hf_flags = stage0_finalize_decision(&in, &out, clear_ok);
+	if (show_menu)
+		hf_flags &= ~STAGE0_HF_FORCE_MENU;
 
 	if (out.dest == STAGE0_DEST_UEFI) {
 		if (sdam >= 0 && m->sdam_stage_offset)

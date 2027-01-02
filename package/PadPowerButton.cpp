@@ -8,6 +8,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include <pexpert/pexpert.h>
@@ -22,6 +23,15 @@ extern "C" bool opd2404_system_sleep_in_progress(void) __attribute__((weak_impor
 namespace {
 constexpr unsigned kPonPpid = 0x013u;
 constexpr unsigned kVolDownPpid = 0x18du;
+constexpr uint64_t kPowerLongPressMs = 1500u;
+
+uint64_t nowMs()
+{
+    uint64_t abs = 0, ns = 0;
+    clock_get_uptime(&abs);
+    absolutetime_to_nanoseconds(abs, &ns);
+    return ns / 1000000ull;
+}
 
 unsigned stage, samples, presses, wakes, sleeps, errors;
 unsigned hidDowns, hidUps;
@@ -90,6 +100,8 @@ void monitor(IOService *display)
     // Debounce state: require two consecutive matching samples and an initial confirmed release.
     int prevPwr = -1, prevUp = -1, prevDown = -1;
     bool pwrArmed = false, hidPwrDown = false;
+    bool pwrHeld = false, pwrCombo = false, pwrLong = false, pwrWakeSwallow = false;
+    uint64_t pwrDownMs = 0;
     bool upArmed = false, downArmed = false;
     bool sentUp = false, sentDown = false, withPower = false;
     unsigned keepAwake = 1;
@@ -138,6 +150,10 @@ void monitor(IOService *display)
         // The press that ended a system sleep is used up; the next one counts once the key was up.
         if (__atomic_exchange_n(&gSwallow, 0u, __ATOMIC_ACQ_REL)) {
             pwrArmed = false;
+            pwrHeld = false;
+            pwrCombo = false;
+            pwrLong = false;
+            pwrWakeSwallow = false;
             prevPwr = -1;
             // macOS wakes dark and turns the screen on only when somebody asks, which took 10 s here. The cover asks in PadSensors.cpp.
             if (opd2404_gop_asleep && opd2404_gop_asleep() && opd2404_display_sleep_request) {
@@ -147,9 +163,24 @@ void monitor(IOService *display)
             }
         }
 
-        // Power key handling (wake + HID System Wake)
+        // Power key handling (ported from PowerKey.h state machine):
+        //   - While asleep: wake immediately on press, swallow the matching release.
+        //   - While awake: hold back sleep at press; cancel if a volume key combo occurs
+        //     or if held >= 1500 ms (long press). Only a clean short-press release sleeps.
         if (prevPwr == pwrDown) {
+            const uint64_t ms = nowMs();
+            const bool anyVolDown = upDown || (vdOk && downDown);
             if (!pwrDown) {
+                if (pwrHeld && !pwrCombo && !pwrLong && !pwrWakeSwallow &&
+                    opd2404_display_sleep_request &&
+                    !(opd2404_gop_asleep && opd2404_gop_asleep())) {
+                    opd2404_display_sleep_request(true);
+                    __atomic_add_fetch(&sleeps, 1, __ATOMIC_RELAXED);
+                }
+                pwrHeld = false;
+                pwrCombo = false;
+                pwrLong = false;
+                pwrWakeSwallow = false;
                 pwrArmed = true;
                 if (hidPwrDown && opd2404_wake_key_send && opd2404_wake_key_send(false) == kIOReturnSuccess) {
                     hidPwrDown = false;
@@ -157,9 +188,15 @@ void monitor(IOService *display)
                 }
             } else if (pwrArmed) {
                 pwrArmed = false;
+                pwrHeld = true;
+                pwrCombo = anyVolDown;
+                pwrLong = false;
+                pwrWakeSwallow = false;
+                pwrDownMs = ms;
                 __atomic_add_fetch(&presses, 1, __ATOMIC_RELAXED);
                 const bool asleep = opd2404_gop_asleep && opd2404_gop_asleep();
                 if (asleep) {
+                    pwrWakeSwallow = true;
                     if (!hidPwrDown && opd2404_wake_key_send && opd2404_wake_key_send(true) == kIOReturnSuccess) {
                         hidPwrDown = true;
                         __atomic_add_fetch(&hidDowns, 1u, __ATOMIC_RELAXED);
@@ -169,10 +206,7 @@ void monitor(IOService *display)
                         root->requestUserActive(display, "PowerButton");
                     }
                     __atomic_add_fetch(&wakes, 1, __ATOMIC_RELAXED);
-                } else if (opd2404_display_sleep_request) {
-                    opd2404_display_sleep_request(true);
-                    __atomic_add_fetch(&sleeps, 1, __ATOMIC_RELAXED);
-                } else {
+                } else if (!opd2404_display_sleep_request) {
                     if (!hidPwrDown && opd2404_wake_key_send && opd2404_wake_key_send(true) == kIOReturnSuccess) {
                         hidPwrDown = true;
                         __atomic_add_fetch(&hidDowns, 1u, __ATOMIC_RELAXED);
@@ -180,6 +214,16 @@ void monitor(IOService *display)
                     if (auto *root = IOService::getPMRootDomain()) {
                         root->requestUserActive(display, "PowerButton");
                         __atomic_add_fetch(&wakes, 1, __ATOMIC_RELAXED);
+                    }
+                }
+            } else if (pwrHeld) {
+                if (anyVolDown) pwrCombo = true;
+                if (!pwrCombo && !pwrLong && !pwrWakeSwallow && ms >= pwrDownMs &&
+                    (ms - pwrDownMs) >= kPowerLongPressMs) {
+                    pwrLong = true;
+                    if (!hidPwrDown && opd2404_wake_key_send && opd2404_wake_key_send(true) == kIOReturnSuccess) {
+                        hidPwrDown = true;
+                        __atomic_add_fetch(&hidDowns, 1u, __ATOMIC_RELAXED);
                     }
                 }
             }
