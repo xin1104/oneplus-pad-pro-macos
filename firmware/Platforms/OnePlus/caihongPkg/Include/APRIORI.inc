@@ -58,7 +58,9 @@ APRIORI DXE {
 !if $(PAD_UFS_BOOT) == 0
   INF Binaries/caihong/QcomPkg/Drivers/SdccDxe/SdccDxe.inf
 !endif
-!if $(PAD_OPEN_UFS) == 0
+!if $(PAD_OPEN_UFS) == 1
+  INF caihongPkg/Drivers/PadUfsEspDxe/PadUfsEspDxe.inf
+!else
   INF Binaries/caihong/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
 !endif
 
@@ -73,7 +75,9 @@ APRIORI DXE {
   INF Binaries/caihong/QcomPkg/Drivers/FeatureEnablerDxe/FeatureEnablerDxe.inf
   INF Binaries/caihong/QcomPkg/Drivers/PILProxyDxe/PILProxyDxe.inf
   INF Binaries/caihong/QcomPkg/Drivers/PILDxe/PILDxe.inf
+!if $(PAD_OPEN_UFS) == 0
   INF Binaries/caihong/QcomPkg/Drivers/GLinkDxe/GLinkDxe.inf
+!endif
 
   INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
   INF MdeModulePkg/Universal/SecurityStubDxe/SecurityStubDxe.inf
