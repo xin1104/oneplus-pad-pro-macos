@@ -268,7 +268,8 @@ static IOLock *padEnsureA750HfiLock()
 }
 
 static AdrenoHfiStatus padA750HfiExchange(unsigned id, const uint32_t *data, size_t words,
-    uint32_t &header, uint32_t &error, uint32_t *value = nullptr)
+    uint32_t &header, uint32_t &error, uint32_t *value = nullptr,
+    uint32_t *voteAckWithoutIrq = nullptr)
 {
     IOLock *lock = padEnsureA750HfiLock();
     if (!lock) {
@@ -321,6 +322,9 @@ static AdrenoHfiStatus padA750HfiExchange(unsigned id, const uint32_t *data, siz
         // 每次迭代都轮询共享内存回应队列，避免丢中断或写指针可见性晚于中断导致干等超时。
         status = AdrenoHfiPoll(&hfi, reply, sizeof(reply) / sizeof(reply[0]), &replyWords, &error);
         if (status != AdrenoHfiEmpty) {
+            if (voteAckWithoutIrq && id == 30u && !(interrupts & kMessageQueue) &&
+                status == AdrenoHfiSuccess && !error)
+                __atomic_add_fetch(voteAckWithoutIrq, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&padA750HfiLastStatus, uint32_t(status), __ATOMIC_RELAXED);
             __atomic_store_n(&padA750HfiLastError, error, __ATOMIC_RELAXED);
             if (value && status == AdrenoHfiSuccess) {
@@ -340,6 +344,8 @@ static AdrenoHfiStatus padA750HfiExchange(unsigned id, const uint32_t *data, siz
     // 超时前做最后一次队列兜底检查；确实超时则清除 pending_header 以便后续请求可恢复。
     status = AdrenoHfiPoll(&hfi, reply, sizeof(reply) / sizeof(reply[0]), &replyWords, &error);
     if (status != AdrenoHfiEmpty) {
+        if (voteAckWithoutIrq && id == 30u && status == AdrenoHfiSuccess && !error)
+            __atomic_add_fetch(voteAckWithoutIrq, 1u, __ATOMIC_RELAXED);
         __atomic_store_n(&padA750HfiLastStatus, uint32_t(status), __ATOMIC_RELAXED);
         __atomic_store_n(&padA750HfiLastError, error, __ATOMIC_RELAXED);
         if (value && status == AdrenoHfiSuccess) {

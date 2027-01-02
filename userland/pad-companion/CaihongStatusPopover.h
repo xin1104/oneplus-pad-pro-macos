@@ -151,7 +151,7 @@ static inline NSImage *CaihongSymbol(NSString *name, CGFloat pt, NSFontWeight we
     return [img imageWithSymbolConfiguration:cfg] ?: img;
 }
 
-/* 缓存着色后的 SF Symbol，避免滚动重绘时频繁 copy + lockFocus 触发离屏光栅化卡顿 */
+/* 缓存预光栅化着色后的 SF Symbol 位图，避免每次 drawRect 重新执行离屏 SourceAtop 混合 */
 static inline NSImage *CaihongTintedSymbol(NSString *name, CGFloat pt, NSFontWeight weight,
                                             NSColor *color, NSAppearance *appearance) {
     if (!name.length || !color) return nil;
@@ -189,14 +189,48 @@ static inline NSImage *CaihongTintedSymbol(NSString *name, CGFloat pt, NSFontWei
     if (!sym) return nil;
     NSSize symSize = sym.size;
     if (symSize.width <= 0.0 || symSize.height <= 0.0) return sym;
-    NSColor *drawColor = resolved;
-    NSImage *tinted = [NSImage imageWithSize:symSize flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
-        [sym drawInRect:dstRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
-        [drawColor set];
-        NSRectFillUsingOperation(dstRect, NSCompositingOperationSourceAtop);
-        return YES;
-    }];
-    tinted.template = NO;
+    const CGFloat scale = 2.0;
+    NSInteger pixW = (NSInteger)ceil(symSize.width * scale);
+    NSInteger pixH = (NSInteger)ceil(symSize.height * scale);
+    if (pixW < 2) pixW = 2;
+    if (pixH < 2) pixH = 2;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+        initWithBitmapDataPlanes:NULL
+                      pixelsWide:pixW
+                      pixelsHigh:pixH
+                   bitsPerSample:8
+                 samplesPerPixel:4
+                        hasAlpha:YES
+                        isPlanar:NO
+                  colorSpaceName:NSCalibratedRGBColorSpace
+                    bitmapFormat:0
+                     bytesPerRow:0
+                    bitsPerPixel:0];
+    NSImage *tinted = nil;
+    if (rep) {
+        rep.size = symSize;
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+        [NSGraphicsContext setCurrentContext:ctx];
+        ctx.imageInterpolation = NSImageInterpolationHigh;
+        NSRect dstRect = NSMakeRect(0.0, 0.0, symSize.width, symSize.height);
+        void (^drawBlock)(void) = ^{
+            [sym drawInRect:dstRect fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+            [resolved set];
+            NSRectFillUsingOperation(dstRect, NSCompositingOperationSourceAtop);
+        };
+        if (eff) {
+            [eff performAsCurrentDrawingAppearance:drawBlock];
+        } else {
+            drawBlock();
+        }
+        [NSGraphicsContext restoreGraphicsState];
+        tinted = [[NSImage alloc] initWithSize:symSize];
+        [tinted addRepresentation:rep];
+        tinted.template = NO;
+    } else {
+        tinted = sym;
+    }
     if (key && tinted) {
         [cache setObject:tinted forKey:key];
     }
@@ -252,6 +286,10 @@ static inline void CaihongSetLabelColorIfChanged(NSTextField *lbl, NSColor *colo
     return self;
 }
 - (BOOL)isFlipped { return YES; }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
 - (void)setCustomFillColor:(NSColor *)customFillColor {
     _customFillColor = customFillColor;
     [self setNeedsDisplay:YES];
@@ -296,6 +334,81 @@ static inline void CaihongSetLabelColorIfChanged(NSTextField *lbl, NSColor *colo
 }
 @end
 
+/* 单图层合并绘制卡片折叠详情键值行，避免展开详情时生成 60+ 独立 NSTextField */
+@interface CaihongDetailRowsView : NSView
+@property (nonatomic, copy) NSArray<NSArray<NSString *> *> *rows;
+@end
+
+@implementation CaihongDetailRowsView
++ (BOOL)isCompatibleWithResponsiveScrolling { return YES; }
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawOnSetNeedsDisplay;
+    }
+    return self;
+}
+- (BOOL)isFlipped { return YES; }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
+- (void)setRows:(NSArray<NSArray<NSString *> *> *)rows {
+    NSArray<NSArray<NSString *> *> *next = rows ? [rows copy] : @[];
+    if (_rows && [_rows isEqualToArray:next]) return;
+    _rows = next;
+    [self setNeedsDisplay:YES];
+}
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    if (_rows.count == 0) return;
+    CGFloat w = self.bounds.size.width;
+    [[[NSColor separatorColor] colorWithAlphaComponent:0.45] setFill];
+    NSRectFillUsingOperation(NSMakeRect(10.0, 3.0, fmax(0.0, w - 20.0), 0.5),
+                             NSCompositingOperationSourceOver);
+
+    static NSMutableParagraphStyle *leftPs = nil;
+    static NSMutableParagraphStyle *rightPs = nil;
+    static NSFont *kFont = nil;
+    static NSFont *vFont = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        leftPs = [[NSMutableParagraphStyle alloc] init];
+        leftPs.alignment = NSTextAlignmentLeft;
+        leftPs.lineBreakMode = NSLineBreakByTruncatingTail;
+        rightPs = [[NSMutableParagraphStyle alloc] init];
+        rightPs.alignment = NSTextAlignmentRight;
+        rightPs.lineBreakMode = NSLineBreakByTruncatingTail;
+        kFont = [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular];
+        vFont = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+    });
+    NSDictionary *kAttrs = @{
+        NSFontAttributeName: kFont,
+        NSForegroundColorAttributeName: [NSColor secondaryLabelColor],
+        NSParagraphStyleAttributeName: leftPs
+    };
+    NSDictionary *vAttrs = @{
+        NSFontAttributeName: vFont,
+        NSForegroundColorAttributeName: [NSColor labelColor],
+        NSParagraphStyleAttributeName: rightPs
+    };
+    CGFloat innerW = fmax(0.0, w - 20.0);
+    CGFloat kW = innerW * 0.42;
+    CGFloat vW = innerW * 0.58;
+    CGFloat y = 9.0;
+    for (NSArray<NSString *> *pair in _rows) {
+        if (pair.count < 2) continue;
+        NSString *k = pair[0];
+        NSString *v = pair[1];
+        if (v.length == 0) continue;
+        [k drawInRect:NSMakeRect(10.0, y, kW, 15.0) withAttributes:kAttrs];
+        [v drawInRect:NSMakeRect(10.0 + kW, y, vW, 15.0) withAttributes:vAttrs];
+        y += 17.0;
+    }
+}
+@end
+
 /* 顶栏 34×34 平板圆角徽章 */
 @interface CaihongSquircleIconView : NSView
 @property (nonatomic, copy) NSString *symbolName;
@@ -303,6 +416,10 @@ static inline void CaihongSetLabelColorIfChanged(NSTextField *lbl, NSColor *colo
 
 @implementation CaihongSquircleIconView
 + (BOOL)isCompatibleWithResponsiveScrolling { return YES; }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:9.0 yRadius:9.0];
@@ -343,6 +460,10 @@ static inline void CaihongSetLabelColorIfChanged(NSTextField *lbl, NSColor *colo
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
     (void)event;
     return self.enabled;
+}
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
 }
 @end
 
@@ -408,9 +529,33 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 @interface CaihongPillButton : CaihongControlButton
 @property (nonatomic, assign) CaihongPillStyle pillStyle;
 @property (nonatomic, copy) NSString *pillText;
++ (NSFont *)pillFont;
++ (CGFloat)preferredWidthForText:(NSString *)text minWidth:(CGFloat)minW maxWidth:(CGFloat)maxW;
+- (void)updatePillStyle:(CaihongPillStyle)style text:(NSString *)text;
 @end
 
 @implementation CaihongPillButton
++ (NSFont *)pillFont {
+    static NSFont *pillFont = nil;
+    static dispatch_once_t pillFontOnce;
+    dispatch_once(&pillFontOnce, ^{
+        pillFont = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightSemibold];
+    });
+    return pillFont;
+}
++ (CGFloat)preferredWidthForText:(NSString *)text minWidth:(CGFloat)minW maxWidth:(CGFloat)maxW {
+    NSString *t = text ?: @"";
+    NSSize sz = [t sizeWithAttributes:@{ NSFontAttributeName: [self pillFont] }];
+    return fmin(fmax(minW, ceil(sz.width) + 16.0), maxW);
+}
+- (void)updatePillStyle:(CaihongPillStyle)style text:(NSString *)text {
+    NSString *next = text ?: @"";
+    BOOL sameText = (_pillText == next) || (_pillText && [_pillText isEqualToString:next]);
+    if (_pillStyle == style && sameText) return;
+    _pillStyle = style;
+    _pillText = [next copy];
+    [self setNeedsDisplay:YES];
+}
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = NSInsetRect(self.bounds, 0.5, 0.5);
@@ -451,13 +596,8 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     [bg setFill];
     [pill fill];
 
-    static NSFont *pillFont = nil;
-    static dispatch_once_t pillFontOnce;
-    dispatch_once(&pillFontOnce, ^{
-        pillFont = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightSemibold];
-    });
     NSDictionary *attrs = @{
-        NSFontAttributeName: pillFont,
+        NSFontAttributeName: [CaihongPillButton pillFont],
         NSForegroundColorAttributeName: fg
     };
     NSString *t = self.pillText ?: @"";
@@ -482,6 +622,9 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     unsigned _pCount;
     double _sVals[OPD2404_SPARKLINE_CAP];
     unsigned _sCount;
+    NSColor *_cachedGradColor;
+    NSString *_cachedGradAppearanceName;
+    NSGradient *_cachedGrad;
 }
 
 + (BOOL)isCompatibleWithResponsiveScrolling { return YES; }
@@ -494,6 +637,13 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         _maxFloor = 100.0;
     }
     return self;
+}
+
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    _cachedGrad = nil;
+    _cachedGradAppearanceName = nil;
+    [self setNeedsDisplay:YES];
 }
 
 - (void)setPrimaryValues:(const double *)vals count:(unsigned)count {
@@ -550,10 +700,17 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         [area lineToPoint:NSMakePoint(lastPt.x, 1.0)];
         [area lineToPoint:NSMakePoint(startX, 1.0)];
         [area closePath];
-        NSGradient *grad = [[NSGradient alloc]
-            initWithStartingColor:[color colorWithAlphaComponent:0.26]
-                      endingColor:[color colorWithAlphaComponent:0.02]];
-        [grad drawInBezierPath:area angle:-90.0];
+        NSString *appName = self.effectiveAppearance.name ?: @"";
+        if (!_cachedGrad ||
+            (_cachedGradColor != color && ![_cachedGradColor isEqual:color]) ||
+            ![_cachedGradAppearanceName isEqualToString:appName]) {
+            _cachedGradColor = color;
+            _cachedGradAppearanceName = [appName copy];
+            _cachedGrad = [[NSGradient alloc]
+                initWithStartingColor:[color colorWithAlphaComponent:0.26]
+                          endingColor:[color colorWithAlphaComponent:0.02]];
+        }
+        [_cachedGrad drawInBezierPath:area angle:-90.0];
     }
 
     [color setStroke];
@@ -599,6 +756,10 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 
 @implementation CaihongCapsuleBarView
 + (BOOL)isCompatibleWithResponsiveScrolling { return YES; }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect b = self.bounds;
@@ -634,10 +795,17 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 @property (nonatomic, copy) NSString *tileTitle;
 @property (nonatomic, assign) BOOL tileActive;
 @property (nonatomic, strong) NSColor *activeColor;
+- (void)updateTileActive:(BOOL)active enabled:(BOOL)enabled;
 @end
 
 @implementation CaihongQuickTileButton
 - (BOOL)isFlipped { return YES; }
+- (void)updateTileActive:(BOOL)active enabled:(BOOL)enabled {
+    if (_tileActive == active && self.enabled == enabled) return;
+    _tileActive = active;
+    self.enabled = enabled;
+    [self setNeedsDisplay:YES];
+}
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     CGFloat w = self.bounds.size.width;
@@ -796,6 +964,10 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 }
 
 - (BOOL)isFlipped { return YES; }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return _barEnabled; }
 - (BOOL)isEnabled { return _barEnabled; }
 - (void)setEnabled:(BOOL)enabled {
@@ -1033,6 +1205,10 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 }
 
 - (BOOL)isFlipped { return YES; }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return _chkEnabled; }
 - (BOOL)isEnabled { return _chkEnabled; }
 - (void)setEnabled:(BOOL)enabled {
@@ -1161,6 +1337,10 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 
 @implementation CaihongSeparatorView
 + (BOOL)isCompatibleWithResponsiveScrolling { return YES; }
+- (void)viewDidChangeEffectiveAppearance {
+    [super viewDidChangeEffectiveAppearance];
+    [self setNeedsDisplay:YES];
+}
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     [[[NSColor separatorColor] colorWithAlphaComponent:0.45] setFill];
@@ -1183,6 +1363,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
          hasPendingBootReq:(BOOL)hasPendingBoot;
 - (void)setCustomizeMode:(BOOL)customize;
 - (void)resetTransientLayoutStateAndRebuild:(BOOL)rebuild;
+- (void)invalidateAppearance;
 @property (nonatomic, assign) BOOL transitioning;
 @property (nonatomic, readonly) BOOL isLiveScrolling;
 - (CGFloat)preferredPopoverHeightForScreen:(NSScreen *)screen;
@@ -1211,8 +1392,8 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     NSPoint _lastScrollOrigin;
     CGFloat _lastContentHeight;
     NSString *_lastLayoutKey;
-    NSMutableDictionary<NSString *, NSTextField *> *_detailValueLabels;
-    NSMutableArray<NSString *> *_detailRowKeys;
+    NSMutableDictionary<NSString *, CaihongDetailRowsView *> *_detailViews;
+    NSMutableDictionary<NSString *, NSNumber *> *_detailRowCounts;
 
     /* 动态遥测控件引用，支持结构未变时就地刷新，避免定时重建分段条与按钮 */
     CaihongPillButton *_verPill;
@@ -1237,6 +1418,33 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     CaihongCapsuleBarView *_otaBar;
     NSTextField *_otaStageLbl;
 
+    /* 快捷控制与开关控件引用，支持交互时就地更新状态而非全树重建 */
+    CaihongQuickTileButton *_tileAutoRotate;
+    CaihongQuickTileButton *_tileKeepAwake;
+    CaihongQuickTileButton *_tileTorch;
+    CaihongQuickTileButton *_tileNightShift;
+    CaihongQuickTileButton *_tileChargeLimit;
+    CaihongQuickTileButton *_tileOsk;
+    CaihongQuickTileButton *_tileReverseMouse;
+    CaihongQuickTileButton *_tileReverseTrackpad;
+    CaihongSegmentedBar *_segRotate;
+    CaihongSegmentedBar *_segOskMode;
+    CaihongSegmentedBar *_segTouchMode;
+    CaihongSegmentedBar *_segPogoPalm;
+    CaihongSegmentedBar *_segPanelHz;
+    CaihongSegmentedBar *_segPanelMin;
+    CaihongSegmentedBar *_segTorch;
+    CaihongSegmentedBar *_segNightShift;
+    CaihongSegmentedBar *_segChargeLimit;
+    CaihongSegmentedBar *_segPerfProfile;
+    CaihongSegmentedBar *_segAutoSleep;
+    CaihongCheckboxButton *_chkTouchWake;
+    CaihongCheckboxButton *_chkAutoFitWindows;
+    CaihongCheckboxButton *_chkMacKeys;
+    CaihongCheckboxButton *_chkOskFocus;
+    CaihongCheckboxButton *_chkAutoUpd;
+    CaihongCheckboxButton *_chkBeta;
+
     /* 复用的本地化辅助 */
     BOOL _zh;
 
@@ -1260,8 +1468,8 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     NSArray<NSString *> *langs = [NSLocale preferredLanguages];
     _zh = (langs.count > 0 && [langs[0] hasPrefix:@"zh"]);
     _lastContentHeight = 560.0;
-    _detailValueLabels = [NSMutableDictionary dictionary];
-    _detailRowKeys = [NSMutableArray array];
+    _detailViews = [NSMutableDictionary dictionary];
+    _detailRowCounts = [NSMutableDictionary dictionary];
 
     _effectView = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0.0, 0.0, kCaihongPopoverWidth, 560.0)];
     _effectView.material = NSVisualEffectMaterialPopover;
@@ -1381,6 +1589,19 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     [self resetTransientLayoutStateAndRebuild:NO];
 }
 
+static void CaihongMarkSubtreeNeedsDisplay(NSView *view) {
+    if (!view) return;
+    [view setNeedsDisplay:YES];
+    for (NSView *sub in view.subviews) {
+        CaihongMarkSubtreeNeedsDisplay(sub);
+    }
+}
+
+- (void)invalidateAppearance {
+    if (!self.isViewLoaded) return;
+    CaihongMarkSubtreeNeedsDisplay(_contentView);
+}
+
 - (void)resetTransientLayoutStateAndRebuild:(BOOL)rebuild {
     _scrollEndGen += 1u;
     _scrollRecoveryScheduled = NO;
@@ -1441,8 +1662,9 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
 }
 
 - (NSString *)currentLayoutKey {
+    /* 仅包含会影响卡片数量、显隐或高度的结构键；纯开关/分段选中态均在 updateDynamicViewsInPlace 中就地刷新 */
     return [NSString stringWithFormat:
-        @"c%d|e%d|b%d,%d,%@|o%d,%d,%d,%d,%d,%@|k%d,%d,%d,%d,%d,%d,%d,%d,%d,%d|r%d,%d,%d,%d|p%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d|h%d,%d,%d|x%d|s%d|m%d|t%d|g%d|w%d",
+        @"c%d|e%d|b%d,%d,%@|o%d,%d,%d,%d,%d,%@|v%d,%d,%d,%d,%d,%d,%d,%d,%d",
         _customizeMode ? 1 : 0,
         _ctrl.expandDetails ? 1 : 0,
         _ctrl.bootStatusKnown ? 1 : 0,
@@ -1454,40 +1676,15 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         _ctrl.checkingUpdate ? 1 : 0,
         (int)_ctrl.updateState,
         _checkedTag ?: @"",
-        _ctrl.autoRotateUnlocked ? 1 : 0,
-        _ctrl.keepAwake ? 1 : 0,
         _snap.hasTorch ? 1 : 0,
         _snap.hasNightShift ? 1 : 0,
         _snap.hasChargeLimit ? 1 : 0,
-        _ctrl.oskVisible ? 1 : 0,
-        _ctrl.reverseMouse ? 1 : 0,
-        _ctrl.reverseTrackpad ? 1 : 0,
-        _ctrl.allowPrerelease ? 1 : 0,
-        _ctrl.disableAutoUpdateCheck ? 1 : 0,
-        _ctrl.rotateLocked ? 1 : 0,
-        _ctrl.rotateDegrees,
-        _ctrl.autoFitRotatedWindows ? 1 : 0,
-        _ctrl.oskFloating ? 1 : 0,
-        _snap.panelHz > 0 ? 1 : 0,
-        _snap.panelAutoMode,
-        _snap.panelAutoMode == 0 ? _snap.panelHz : 0,
-        _snap.hasPanelAutoMinHz ? 1 : 0,
-        _snap.panelAutoMinHz,
-        opd2404_torch_bucket_percent(_snap.torchPct),
-        opd2404_night_shift_bucket_kelvin(_snap.nightShiftKelvin),
-        opd2404_charge_limit_bucket_pct(_snap.chargeLimitPct),
         _snap.hasPogoMacKeys ? 1 : 0,
-        _snap.pogoMacKeys ? 1 : 0,
-        _ctrl.oskFocusMode ? 1 : 0,
-        _snap.pencil.attached ? 1 : 0,
-        _snap.battery.external_power ? 1 : 0,
+        _snap.panelHz > 0 ? 1 : 0,
+        (_snap.hasPanelAutoMinHz && _snap.panelAutoMode != 0) ? 1 : 0,
         _snap.memory.valid ? 1 : 0,
         _snap.crashlogHasPanic ? 1 : 0,
-        opd2404_auto_sleep_bucket_sec(_ctrl.autoSleepDelaySec),
-        opd2404_perf_profile_bucket(_ctrl.perfProfile),
-        opd2404_touch_mode_bucket(_ctrl.touchMode),
-        opd2404_pogo_palm_bucket_ms(_ctrl.pogoPalmMs),
-        _ctrl.touchWakeEnabled ? 1 : 0];
+        _ctrl.oskFocusMode ? 1 : 0];
 }
 
 - (void)clearDynamicViewRefs {
@@ -1512,8 +1709,33 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     _pwrFootRLbl = nil;
     _otaBar = nil;
     _otaStageLbl = nil;
-    [_detailValueLabels removeAllObjects];
-    [_detailRowKeys removeAllObjects];
+    _tileAutoRotate = nil;
+    _tileKeepAwake = nil;
+    _tileTorch = nil;
+    _tileNightShift = nil;
+    _tileChargeLimit = nil;
+    _tileOsk = nil;
+    _tileReverseMouse = nil;
+    _tileReverseTrackpad = nil;
+    _segRotate = nil;
+    _segOskMode = nil;
+    _segTouchMode = nil;
+    _segPogoPalm = nil;
+    _segPanelHz = nil;
+    _segPanelMin = nil;
+    _segTorch = nil;
+    _segNightShift = nil;
+    _segChargeLimit = nil;
+    _segPerfProfile = nil;
+    _segAutoSleep = nil;
+    _chkTouchWake = nil;
+    _chkAutoFitWindows = nil;
+    _chkMacKeys = nil;
+    _chkOskFocus = nil;
+    _chkAutoUpd = nil;
+    _chkBeta = nil;
+    [_detailViews removeAllObjects];
+    [_detailRowCounts removeAllObjects];
 }
 
 - (NSArray<NSArray<NSString *> *> *)cpuDetailRows {
@@ -1694,6 +1916,51 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     return rows;
 }
 
+- (void)computePowerPillStyle:(CaihongPillStyle *)outStyle text:(NSString **)outText width:(CGFloat *)outWidth {
+    char wBuf[24] = {0};
+    NSString *badgeText = @"";
+    CaihongPillStyle badgeStyle = CaihongPillNeutral;
+    if (_snap.battery.external_power) {
+        const char *protoName = opd2404_charger_protocol_label(_snap.charger.protocol, _zh ? true : false);
+        NSString *protoStr = [NSString stringWithUTF8String:protoName ?: ""] ?: @"";
+        int showDw = (_snap.power.input_deci_w > 0) ? _snap.power.input_deci_w : _snap.power.battery_deci_w;
+        if (showDw > 0) {
+            opd2404_format_watts_compact(showDw, wBuf, sizeof(wBuf));
+            NSString *wStr = [NSString stringWithUTF8String:wBuf] ?: @"-- W";
+            badgeText = [NSString stringWithFormat:@"⚡ %@ · %@", protoStr, wStr];
+        } else {
+            badgeText = [NSString stringWithFormat:@"⚡ %@", protoStr];
+        }
+        if (_snap.power.supervooc_active) badgeStyle = CaihongPillSupervooc;
+        else if (_snap.power.fast_charging) badgeStyle = CaihongPillFastCharge;
+        else badgeStyle = CaihongPillAccentSubtle;
+    } else if (_snap.power.load_deci_w > 0) {
+        opd2404_format_watts_compact(_snap.power.load_deci_w, wBuf, sizeof(wBuf));
+        NSString *wStr = [NSString stringWithUTF8String:wBuf] ?: @"-- W";
+        badgeText = [NSString stringWithFormat:[self L:@"整机功耗 %@" en:@"Load %@"], wStr];
+    } else {
+        badgeText = [self L:@"待采样" en:@"Sampling"];
+    }
+    if (outStyle) *outStyle = badgeStyle;
+    if (outText) *outText = badgeText;
+    if (outWidth) *outWidth = [CaihongPillButton preferredWidthForText:badgeText minWidth:82.0 maxWidth:188.0];
+}
+
+- (void)applyPowerPill:(CaihongPillButton *)pill fullWidth:(CGFloat)fullW {
+    if (!pill) return;
+    CaihongPillStyle badgeStyle = CaihongPillNeutral;
+    NSString *badgeText = @"";
+    CGFloat pPillW = 82.0;
+    [self computePowerPillStyle:&badgeStyle text:&badgeText width:&pPillW];
+    [pill updatePillStyle:badgeStyle text:badgeText];
+    NSRect nextFrame = NSMakeRect(fullW - 10.0 - pPillW, 7.5, pPillW, 19.0);
+    if (fabs(pill.frame.size.width - pPillW) > 0.5 || fabs(pill.frame.origin.x - nextFrame.origin.x) > 0.5) {
+        pill.frame = nextFrame;
+        [pill setNeedsDisplay:YES];
+        [pill.superview setNeedsDisplay:YES];
+    }
+}
+
 - (BOOL)updateExpandedDetailLabelsInPlace {
     if (!_ctrl.expandDetails) return YES;
     NSArray<NSDictionary *> *groups = @[
@@ -1703,27 +1970,21 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         @{ @"g": @"pwr", @"rows": [self pwrDetailRows] },
         @{ @"g": @"hw",  @"rows": [self hwDetailRows] },
     ];
-    NSMutableArray<NSString *> *newKeys = [NSMutableArray arrayWithCapacity:_detailRowKeys.count];
-    NSMutableDictionary<NSString *, NSString *> *newVals = [NSMutableDictionary dictionaryWithCapacity:_detailRowKeys.count];
     for (NSDictionary *entry in groups) {
         NSString *g = entry[@"g"];
         NSArray<NSArray<NSString *> *> *rows = entry[@"rows"];
+        NSMutableArray<NSArray<NSString *> *> *visible = [NSMutableArray arrayWithCapacity:rows.count];
         for (NSArray<NSString *> *pair in rows) {
-            if (pair.count < 2 || pair[1].length == 0) continue;
-            NSString *fullKey = [NSString stringWithFormat:@"%@|%@", g, pair[0]];
-            [newKeys addObject:fullKey];
-            newVals[fullKey] = pair[1];
+            if (pair.count >= 2 && pair[1].length > 0) [visible addObject:pair];
         }
-    }
-    if (![newKeys isEqualToArray:_detailRowKeys]) {
-        return NO;
-    }
-    for (NSString *fullKey in newKeys) {
-        NSTextField *lbl = _detailValueLabels[fullKey];
-        if (!lbl) return NO;
-        NSString *val = newVals[fullKey] ?: @"";
-        if (![lbl.stringValue isEqualToString:val]) {
-            lbl.stringValue = val;
+        NSUInteger prevCount = [_detailRowCounts[g] unsignedIntegerValue];
+        if (visible.count != prevCount) {
+            return NO;
+        }
+        if (visible.count > 0) {
+            CaihongDetailRowsView *dv = _detailViews[g];
+            if (!dv) return NO;
+            dv.rows = visible;
         }
     }
     return YES;
@@ -1839,35 +2100,8 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         CaihongSetLabelTextIfChanged(_pwrTitleLbl, batTitleStr);
     }
     if (_pwrPill) {
-        char wBuf[24] = {0};
-        NSString *badgeText = @"";
-        CaihongPillStyle badgeStyle = CaihongPillNeutral;
-        if (_snap.battery.external_power) {
-            const char *protoName = opd2404_charger_protocol_label(_snap.charger.protocol, _zh ? true : false);
-            NSString *protoStr = [NSString stringWithUTF8String:protoName ?: ""] ?: @"";
-            int showDw = (_snap.power.input_deci_w > 0) ? _snap.power.input_deci_w : _snap.power.battery_deci_w;
-            if (showDw > 0) {
-                opd2404_format_watts_compact(showDw, wBuf, sizeof(wBuf));
-                NSString *wStr = [NSString stringWithUTF8String:wBuf] ?: @"-- W";
-                badgeText = [NSString stringWithFormat:@"⚡ %@ · %@", protoStr, wStr];
-            } else {
-                badgeText = [NSString stringWithFormat:@"⚡ %@", protoStr];
-            }
-            if (_snap.power.supervooc_active) badgeStyle = CaihongPillSupervooc;
-            else if (_snap.power.fast_charging) badgeStyle = CaihongPillFastCharge;
-            else badgeStyle = CaihongPillAccentSubtle;
-        } else if (_snap.power.load_deci_w > 0) {
-            opd2404_format_watts_compact(_snap.power.load_deci_w, wBuf, sizeof(wBuf));
-            NSString *wStr = [NSString stringWithUTF8String:wBuf] ?: @"-- W";
-            badgeText = [NSString stringWithFormat:[self L:@"整机功耗 %@" en:@"Load %@"], wStr];
-        } else {
-            badgeText = [self L:@"待采样" en:@"Sampling"];
-        }
-        if (_pwrPill.pillStyle != badgeStyle || ![_pwrPill.pillText isEqualToString:badgeText]) {
-            _pwrPill.pillStyle = badgeStyle;
-            _pwrPill.pillText = badgeText;
-            [_pwrPill setNeedsDisplay:YES];
-        }
+        const CGFloat fullW = kCaihongPopoverWidth - kCaihongOuterPad * 2.0;
+        [self applyPowerPill:_pwrPill fullWidth:fullW];
     }
     if (_batBar) {
         double nextBatFrac = (_snap.battery.percent >= 0) ? ((double)_snap.battery.percent / 100.0) : 0.0;
@@ -1946,6 +2180,104 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                : [NSString stringWithFormat:[self L:@"正在更新 (%d%%)…" en:@"Updating (%d%%)…"], _ctrl.otaPercent]);
         CaihongSetLabelTextIfChanged(_otaStageLbl, stageTxt);
     }
+
+    /* 快捷控制磁贴、分段条与复选框就地同步，避免每次点击全树重建 */
+    [_tileAutoRotate updateTileActive:_ctrl.autoRotateUnlocked enabled:YES];
+    [_tileKeepAwake updateTileActive:_ctrl.keepAwake enabled:YES];
+    [_tileTorch updateTileActive:(_snap.torchPct > 0) enabled:_snap.hasTorch];
+    [_tileNightShift updateTileActive:(_snap.hasNightShift && _snap.nightShiftKelvin > 0) enabled:_snap.hasNightShift];
+    [_tileChargeLimit updateTileActive:(_snap.hasChargeLimit && _snap.chargeLimitPct < 100) enabled:_snap.hasChargeLimit];
+    [_tileOsk updateTileActive:_ctrl.oskVisible enabled:YES];
+    [_tileReverseMouse updateTileActive:_ctrl.reverseMouse enabled:YES];
+    [_tileReverseTrackpad updateTileActive:_ctrl.reverseTrackpad enabled:YES];
+
+    if (_segRotate) {
+        NSInteger rotSel = 0;
+        if (_ctrl.rotateLocked) {
+            if (_ctrl.rotateDegrees == 0) rotSel = 1;
+            else if (_ctrl.rotateDegrees == 90) rotSel = 2;
+            else if (_ctrl.rotateDegrees == 180) rotSel = 3;
+            else if (_ctrl.rotateDegrees == 270) rotSel = 4;
+            else rotSel = 1;
+        }
+        if (_segRotate.selectedSegment != rotSel) _segRotate.selectedSegment = rotSel;
+    }
+    if (_segOskMode) {
+        NSInteger sel = _ctrl.oskFloating ? 1 : 0;
+        if (_segOskMode.selectedSegment != sel) _segOskMode.selectedSegment = sel;
+    }
+    if (_segTouchMode) {
+        NSInteger sel = opd2404_touch_mode_bucket(_ctrl.touchMode);
+        if (_segTouchMode.selectedSegment != sel) _segTouchMode.selectedSegment = sel;
+    }
+    if (_segPogoPalm) {
+        int palmMs = opd2404_pogo_palm_bucket_ms(_ctrl.pogoPalmMs);
+        NSInteger sel = (palmMs == 0) ? 0 : (palmMs == 300 ? 1 : 2);
+        if (_segPogoPalm.selectedSegment != sel) _segPogoPalm.selectedSegment = sel;
+    }
+    if (_segPanelHz) {
+        NSInteger sel = -1;
+        if (_snap.panelAutoMode > 0) sel = 0;
+        else if (_snap.panelAutoMode == 0) {
+            sel = _snap.panelHz == 30 ? 1 : (_snap.panelHz == 60 ? 2 :
+                  (_snap.panelHz == 120 ? 3 : (_snap.panelHz == 144 ? 4 : -1)));
+        }
+        if (_segPanelHz.selectedSegment != sel) _segPanelHz.selectedSegment = sel;
+    }
+    if (_segPanelMin) {
+        NSInteger sel = (_snap.panelAutoMinHz == 30 ? 0 : (_snap.panelAutoMinHz == 60 ? 1 : 2));
+        if (_segPanelMin.selectedSegment != sel) _segPanelMin.selectedSegment = sel;
+    }
+    if (_segTorch) {
+        int b = opd2404_torch_bucket_percent(_snap.torchPct);
+        NSInteger sel = (b == 0) ? 0 : (b == 25 ? 1 : (b == 50 ? 2 : (b == 75 ? 3 : 4)));
+        if (_segTorch.selectedSegment != sel) _segTorch.selectedSegment = sel;
+    }
+    if (_segNightShift) {
+        int k = opd2404_night_shift_bucket_kelvin(_snap.nightShiftKelvin);
+        NSInteger sel = (k == 0) ? 0 : (k == 4800 ? 1 : (k == 3800 ? 2 : 3));
+        if (_segNightShift.selectedSegment != sel) _segNightShift.selectedSegment = sel;
+    }
+    if (_segChargeLimit) {
+        int lim = opd2404_charge_limit_bucket_pct(_snap.chargeLimitPct);
+        NSInteger sel = (lim == 80) ? 0 : (lim == 90 ? 1 : 2);
+        if (_segChargeLimit.selectedSegment != sel) _segChargeLimit.selectedSegment = sel;
+    }
+    if (_segPerfProfile) {
+        NSInteger sel = opd2404_perf_profile_bucket(_ctrl.perfProfile);
+        if (_segPerfProfile.selectedSegment != sel) _segPerfProfile.selectedSegment = sel;
+    }
+    if (_segAutoSleep) {
+        int sleepSec = opd2404_auto_sleep_bucket_sec(_ctrl.autoSleepDelaySec);
+        NSInteger sel = (sleepSec == 0) ? 0 : (sleepSec == 10 ? 1 : (sleepSec == 30 ? 2 : 3));
+        if (_segAutoSleep.selectedSegment != sel) _segAutoSleep.selectedSegment = sel;
+    }
+    if (_chkTouchWake) {
+        NSControlStateValue st = _ctrl.touchWakeEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+        if (_chkTouchWake.state != st) _chkTouchWake.state = st;
+    }
+    if (_chkAutoFitWindows) {
+        NSControlStateValue st = _ctrl.autoFitRotatedWindows ? NSControlStateValueOn : NSControlStateValueOff;
+        if (_chkAutoFitWindows.state != st) _chkAutoFitWindows.state = st;
+    }
+    if (_chkMacKeys) {
+        NSControlStateValue st = (_snap.hasPogoMacKeys && _snap.pogoMacKeys != 0)
+            ? NSControlStateValueOn : NSControlStateValueOff;
+        if (_chkMacKeys.state != st) _chkMacKeys.state = st;
+        if (_chkMacKeys.enabled != (_snap.hasPogoMacKeys ? YES : NO)) _chkMacKeys.enabled = _snap.hasPogoMacKeys ? YES : NO;
+    }
+    if (_chkOskFocus) {
+        NSControlStateValue st = _ctrl.oskFocusMode ? NSControlStateValueOn : NSControlStateValueOff;
+        if (_chkOskFocus.state != st) _chkOskFocus.state = st;
+    }
+    if (_chkAutoUpd) {
+        NSControlStateValue st = _ctrl.disableAutoUpdateCheck ? NSControlStateValueOff : NSControlStateValueOn;
+        if (_chkAutoUpd.state != st) _chkAutoUpd.state = st;
+    }
+    if (_chkBeta) {
+        NSControlStateValue st = _ctrl.allowPrerelease ? NSControlStateValueOn : NSControlStateValueOff;
+        if (_chkBeta.state != st) _chkBeta.state = st;
+    }
 }
 
 - (void)refreshLayoutWhenIdle {
@@ -1974,35 +2306,24 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     [self rebuildLayout];
 }
 
-/* 添加折叠详情键值对行到卡片中，并记录值标签引用供展开态就地更新 */
+/* 使用单图层 CaihongDetailRowsView 合并绘制卡片折叠详情，避免生成 60+ 独立 NSTextField */
 - (CGFloat)addDetailRows:(NSArray<NSArray<NSString *> *> *)rows groupKey:(NSString *)groupKey toCard:(NSView *)card startY:(CGFloat)y width:(CGFloat)w {
-    if (rows.count == 0) return y;
-    CaihongSeparatorView *sep = [[CaihongSeparatorView alloc] initWithFrame:NSMakeRect(10.0, y + 3.0, w - 20.0, 1.0)];
-    [card addSubview:sep];
-    y += 9.0;
-
-    NSFont *kFont = [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular];
-    NSFont *vFont = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
+    NSMutableArray<NSArray<NSString *> *> *visible = [NSMutableArray arrayWithCapacity:rows.count];
     for (NSArray<NSString *> *pair in rows) {
-        if (pair.count < 2) continue;
-        NSString *k = pair[0];
-        NSString *v = pair[1];
-        if (v.length == 0) continue;
-        NSTextField *kl = CaihongMakeLabel(k, kFont, [NSColor secondaryLabelColor], NSTextAlignmentLeft);
-        kl.frame = NSMakeRect(10.0, y, (w - 20.0) * 0.42, 15.0);
-        [card addSubview:kl];
-
-        NSTextField *vl = CaihongMakeLabel(v, vFont, [NSColor labelColor], NSTextAlignmentRight);
-        vl.frame = NSMakeRect(10.0 + (w - 20.0) * 0.42, y, (w - 20.0) * 0.58, 15.0);
-        [card addSubview:vl];
-        if (groupKey.length > 0) {
-            NSString *fullKey = [NSString stringWithFormat:@"%@|%@", groupKey, k];
-            [_detailRowKeys addObject:fullKey];
-            _detailValueLabels[fullKey] = vl;
-        }
-        y += 17.0;
+        if (pair.count >= 2 && pair[1].length > 0) [visible addObject:pair];
     }
-    return y + 4.0;
+    if (groupKey.length > 0) {
+        _detailRowCounts[groupKey] = @(visible.count);
+    }
+    if (visible.count == 0) return y;
+    CGFloat h = 9.0 + (CGFloat)visible.count * 17.0 + 4.0;
+    CaihongDetailRowsView *dv = [[CaihongDetailRowsView alloc] initWithFrame:NSMakeRect(0.0, y, w, h)];
+    dv.rows = visible;
+    [card addSubview:dv];
+    if (groupKey.length > 0) {
+        _detailViews[groupKey] = dv;
+    }
+    return y + h;
 }
 
 - (void)rebuildLayout {
@@ -2320,40 +2641,12 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     _pwrTitleLbl = pwrTitle;
 
     /* 功率与协议胶囊徽章 */
-    char wBuf[24] = {0};
-    NSString *badgeText = @"";
-    CaihongPillStyle badgeStyle = CaihongPillNeutral;
-    if (_snap.battery.external_power) {
-        const char *protoName = opd2404_charger_protocol_label(_snap.charger.protocol, _zh ? true : false);
-        NSString *protoStr = [NSString stringWithUTF8String:protoName ?: ""] ?: @"";
-        int showDw = (_snap.power.input_deci_w > 0) ? _snap.power.input_deci_w : _snap.power.battery_deci_w;
-        if (showDw > 0) {
-            opd2404_format_watts_compact(showDw, wBuf, sizeof(wBuf));
-            NSString *wStr = [NSString stringWithUTF8String:wBuf] ?: @"-- W";
-            badgeText = [NSString stringWithFormat:@"⚡ %@ · %@", protoStr, wStr];
-        } else {
-            badgeText = [NSString stringWithFormat:@"⚡ %@", protoStr];
-        }
-        if (_snap.power.supervooc_active) badgeStyle = CaihongPillSupervooc;
-        else if (_snap.power.fast_charging) badgeStyle = CaihongPillFastCharge;
-        else badgeStyle = CaihongPillAccentSubtle;
-    } else if (_snap.power.load_deci_w > 0) {
-        opd2404_format_watts_compact(_snap.power.load_deci_w, wBuf, sizeof(wBuf));
-        NSString *wStr = [NSString stringWithUTF8String:wBuf] ?: @"-- W";
-        badgeText = [NSString stringWithFormat:[self L:@"整机功耗 %@" en:@"Load %@"], wStr];
-        badgeStyle = CaihongPillNeutral;
-    } else {
-        badgeText = [self L:@"待采样" en:@"Sampling"];
-    }
     CaihongPillButton *pwrPill = [[CaihongPillButton alloc] initWithFrame:NSZeroRect];
     pwrPill.bordered = NO;
     pwrPill.enabled = NO;
-    pwrPill.pillStyle = badgeStyle;
-    pwrPill.pillText = badgeText;
-    CGFloat pPillW = fmin(fmax(82.0, badgeText.length * 7.2 + 16.0), 188.0);
-    pwrPill.frame = NSMakeRect(fullW - 10.0 - pPillW, 7.5, pPillW, 19.0);
     [pwrCard addSubview:pwrPill];
     _pwrPill = pwrPill;
+    [self applyPowerPill:pwrPill fullWidth:fullW];
 
     CaihongCapsuleBarView *batBar = [[CaihongCapsuleBarView alloc] initWithFrame:NSMakeRect(10.0, 35.0, fullW - 20.0, 9.0)];
     batBar.primaryFraction = (_snap.battery.percent >= 0) ? ((double)_snap.battery.percent / 100.0) : 0.0;
@@ -2553,6 +2846,14 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         btn.target = self;
         btn.action = NSSelectorFromString(t[@"sel"]);
         [card addSubview:btn];
+        if (i == 0) _tileAutoRotate = btn;
+        else if (i == 1) _tileKeepAwake = btn;
+        else if (i == 2) _tileTorch = btn;
+        else if (i == 3) _tileNightShift = btn;
+        else if (i == 4) _tileChargeLimit = btn;
+        else if (i == 5) _tileOsk = btn;
+        else if (i == 6) _tileReverseMouse = btn;
+        else if (i == 7) _tileReverseTrackpad = btn;
     }
     cy += 2.0 * (tileH + 4.0) + 4.0;
 
@@ -2570,7 +2871,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                                labels:@[[self L:@"自动" en:@"Auto"], @"0°", @"90°", @"180°", @"270°"]
                              selected:rotSel
                                action:@selector(onSegRotateChanged:)
-                               toCard:card atY:cy width:fullW];
+                               toCard:card atY:cy width:fullW outControl:&_segRotate];
     }
 
     /* 键盘形态切换分段条（仅启用半屏触控键盘时显示：停靠 / 悬浮） */
@@ -2579,7 +2880,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                                labels:@[[self L:@"停靠" en:@"Docked"], [self L:@"悬浮" en:@"Floating"]]
                              selected:(_ctrl.oskFloating ? 1 : 0)
                                action:@selector(onSegOskModeChanged:)
-                               toCard:card atY:cy width:fullW];
+                               toCard:card atY:cy width:fullW outControl:&_segOskMode];
     }
 
     /* 触控输入模式分段条（直触 / 触控板） */
@@ -2587,7 +2888,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                            labels:@[[self L:@"直触" en:@"Direct"], [self L:@"触控板" en:@"Trackpad"]]
                          selected:opd2404_touch_mode_bucket(_ctrl.touchMode)
                            action:@selector(onSegTouchModeChanged:)
-                           toCard:card atY:cy width:fullW];
+                           toCard:card atY:cy width:fullW outControl:&_segTouchMode];
 
     /* 磁吸键盘打字防误触分段条（关 / 标准 / 加强） */
     {
@@ -2598,7 +2899,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                                         [self L:@"加强" en:@"Strong"]]
                              selected:palmSel
                                action:@selector(onSegPogoPalmChanged:)
-                               toCard:card atY:cy width:fullW];
+                               toCard:card atY:cy width:fullW outControl:&_segPogoPalm];
     }
 
     /* 息屏点触亮屏开关 */
@@ -2609,6 +2910,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         wakeChk.font = [NSFont systemFontOfSize:11.0];
         wakeChk.frame = NSMakeRect(10.0, cy + 2.0, fullW - 20.0, 18.0);
         [card addSubview:wakeChk];
+        _chkTouchWake = wakeChk;
         cy += 22.0;
     }
 
@@ -2620,6 +2922,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         fitChk.font = [NSFont systemFontOfSize:11.0];
         fitChk.frame = NSMakeRect(10.0, cy + 3.0, fullW - 96.0, 18.0);
         [card addSubview:fitChk];
+        _chkAutoFitWindows = fitChk;
 
         CaihongActionButton *fitNowBtn = [[CaihongActionButton alloc] initWithFrame:NSMakeRect(fullW - 82.0, cy, 72.0, 22.0)];
         fitNowBtn.bordered = NO;
@@ -2641,14 +2944,14 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         cy = [self addSegmentRowTitle:[self L:@"刷新率 Hz" en:@"Refresh Hz"]
                                labels:@[[self L:@"自动" en:@"Auto"], @"30", @"60", @"120", @"144"]
                              selected:selected action:@selector(onSegPanelHzChanged:)
-                               toCard:card atY:cy width:fullW];
+                               toCard:card atY:cy width:fullW outControl:&_segPanelHz];
     }
     if (_snap.hasPanelAutoMinHz && _snap.panelAutoMode != 0) {
         cy = [self addSegmentRowTitle:[self L:@"空闲下限" en:@"Idle Min"]
                                labels:@[@"30 Hz", @"60 Hz", @"120 Hz"]
                              selected:(_snap.panelAutoMinHz == 30 ? 0 : (_snap.panelAutoMinHz == 60 ? 1 : 2))
                                action:@selector(onSegPanelMinChanged:)
-                               toCard:card atY:cy width:fullW];
+                               toCard:card atY:cy width:fullW outControl:&_segPanelMin];
     }
 
     /* 手电筒多档亮度分段条 */
@@ -2659,7 +2962,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                                labels:@[[self L:@"关" en:@"Off"], @"25%", @"50%", @"75%", @"100%"]
                              selected:sel
                                action:@selector(onSegTorchChanged:)
-                               toCard:card atY:cy width:fullW];
+                               toCard:card atY:cy width:fullW outControl:&_segTorch];
     }
 
     /* 夜览暖色温分段条 */
@@ -2670,7 +2973,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                                labels:@[[self L:@"关" en:@"Off"], @"4800K", @"3800K", @"3000K"]
                              selected:sel
                                action:@selector(onSegNightShiftChanged:)
-                               toCard:card atY:cy width:fullW];
+                               toCard:card atY:cy width:fullW outControl:&_segNightShift];
     }
 
     /* 电池养护上限分段条 */
@@ -2681,7 +2984,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                                labels:@[@"80%", @"90%", @"100%"]
                              selected:sel
                                action:@selector(onSegChargeLimitChanged:)
-                               toCard:card atY:cy width:fullW];
+                               toCard:card atY:cy width:fullW outControl:&_segChargeLimit];
     }
 
     /* 性能与温控模式分段条（节能 / 均衡 / 性能） */
@@ -2692,7 +2995,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                                         [self L:@"性能" en:@"Boost"]]
                              selected:perf
                                action:@selector(onSegPerfProfileChanged:)
-                               toCard:card atY:cy width:fullW];
+                               toCard:card atY:cy width:fullW outControl:&_segPerfProfile];
     }
 
     /* 息屏自动深睡延迟分段条 */
@@ -2704,7 +3007,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                                         [self L:@"30秒" en:@"30s"], [self L:@"60秒" en:@"60s"]]
                              selected:sel
                                action:@selector(onSegAutoSleepChanged:)
-                               toCard:card atY:cy width:fullW];
+                               toCard:card atY:cy width:fullW outControl:&_segAutoSleep];
     }
 
     /* 磁吸键盘 Mac 键位与软键盘焦点联动开关行 */
@@ -2720,6 +3023,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
         macChk.font = [NSFont systemFontOfSize:11.0];
         macChk.frame = NSMakeRect(10.0, cy + 2.0, fullW - 20.0, 18.0);
         [card addSubview:macChk];
+        _chkMacKeys = macChk;
         cy += 22.0;
     }
 
@@ -2729,6 +3033,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     oskFocusChk.font = [NSFont systemFontOfSize:11.0];
     oskFocusChk.frame = NSMakeRect(10.0, cy + 2.0, fullW - 20.0, 18.0);
     [card addSubview:oskFocusChk];
+    _chkOskFocus = oskFocusChk;
     cy += 26.0;
 
     card.frame = NSMakeRect(kCaihongOuterPad, y, fullW, cy + 4.0);
@@ -2742,7 +3047,8 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
                        action:(SEL)action
                        toCard:(NSView *)card
                           atY:(CGFloat)y
-                        width:(CGFloat)fullW {
+                        width:(CGFloat)fullW
+                   outControl:(CaihongSegmentedBar * __strong *)outControl {
     CaihongSegmentedBar *seg = [CaihongSegmentedBar segmentedBarWithLabels:labels
                                                                   selected:selected
                                                                     target:self
@@ -2752,6 +3058,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     seg.font = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightMedium];
     seg.frame = NSMakeRect(10.0, y, fullW - 20.0, 22.0);
     [card addSubview:seg];
+    if (outControl) *outControl = seg;
     return y + 27.0;
 }
 
@@ -2793,6 +3100,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     autoUpdChk.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
     autoUpdChk.frame = NSMakeRect(10.0, cy - 1.0, fullW - 140.0, 18.0);
     [card addSubview:autoUpdChk];
+    _chkAutoUpd = autoUpdChk;
 
     CaihongCheckboxButton *betaChk = [CaihongCheckboxButton checkboxWithTitle:[self L:@"预览版 (Beta)" en:@"Beta Channel"]
                                                                        target:self action:@selector(onToggleBetaChannel:)];
@@ -2800,6 +3108,7 @@ typedef NS_ENUM(NSInteger, CaihongPillStyle) {
     betaChk.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
     betaChk.frame = NSMakeRect(fullW - 122.0, cy - 1.0, 114.0, 18.0);
     [card addSubview:betaChk];
+    _chkBeta = betaChk;
     cy += 22.0;
 
     /* GitHub OTA 实时下载/安装或回退进度条 */

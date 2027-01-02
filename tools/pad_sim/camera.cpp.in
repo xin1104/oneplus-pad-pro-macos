@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// @CAMERA@
+using IOReturn = int;
+using IOByteCount = size_t;
+constexpr IOReturn kIOReturnSuccess=0, kIOReturnAborted=-1, kIOReturnIOError=-2,
+    kIOReturnNoResources=-3, kIOReturnBadArgument=-4, kIOReturnNotReady=-5,
+    kIOReturnUnsupported=-6;
+constexpr int THREAD_UNINT=0, THREAD_TIMED_OUT=1, kMillisecondScale=1000000;
+constexpr unsigned kUvcFrameBytes=kOpdCamOutYuy2Bytes, kUvcMaxPayload=65536;
+uint64_t now=1000000;
+uint64_t mach_absolute_time() { return now; }
+uint64_t nowMicroframes() { return now/125000; }
+void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+void clock_interval_to_deadline(unsigned m, unsigned scale, uint64_t *t) { *t=now+m*scale; }
+void *IOMallocData(size_t) { return dst; }
+std::function<int()> onIdle;
+std::function<void()> beforeGate;
+int IOLockSleepDeadline(IOLock *q, void *, uint64_t, int) {
+    IOLockUnlock(q);
+    int rc=onIdle();
+    IOLockLock(q);
+    return rc;
+}
+void IOLockSleep(IOLock *q, void *v, int u) { IOLockSleepDeadline(q,v,0,u); }
+struct OSObject {};
+struct IOWorkLoop {
+    int refs=0;
+    void retain() { ++refs; }
+    void release() { --refs; }
+    bool inGate() { return true; }
+    using Action = IOReturn (*)(OSObject *, void *, void *, void *, void *);
+    int runAction(Action action, OSObject *o, void *a) {
+        if (beforeGate) { auto f=beforeGate; beforeGate=nullptr; f(); }
+        return action(o,a,nullptr,nullptr,nullptr);
+    }
+} wl;
+struct IOService : OSObject {
+    unsigned idx=0;
+    IOWorkLoop *getWorkLoop() { return &wl; }
+};
+struct UsbSetupPacket {};
+struct IOMemoryDescriptor {
+    uint32_t pts=0;
+    uint8_t tag=0;
+    unsigned writes=0;
+    size_t getLength() const { return kUvcMaxPayload; }
+    size_t writeBytes(size_t off,const void *p,size_t n) {
+        ++writes;
+        if (off==0) memcpy(&pts,static_cast<const uint8_t *>(p)+2,4);
+        else tag=*static_cast<const uint8_t *>(p);
+        return n;
+    }
+};
+struct Req {
+    IOService device;
+    IOMemoryDescriptor buf;
+    void *pipe=nullptr;
+    int status=99;
+    unsigned bytes=0, completed=0;
+};
+IOService *uvc_req_get_device(void *r) { return &static_cast<Req *>(r)->device; }
+void *uvc_req_get_pipe(void *r) { return static_cast<Req *>(r)->pipe; }
+const void *uvc_pipe_get_ep_desc(void *,int) { static uint8_t ep[]={7,5,0x81,2}; return ep; }
+const void *uvc_req_get_setup(void *) { return nullptr; }
+IOMemoryDescriptor *uvc_req_get_buffer(void *r) { return &static_cast<Req *>(r)->buf; }
+unsigned uvc_req_get_io_length(void *) { return kUvcMaxPayload; }
+void uvc_req_set_status(void *r,int s) { static_cast<Req *>(r)->status=s; }
+void uvc_req_set_bytes_transferred(void *r,unsigned n) { static_cast<Req *>(r)->bytes=n; }
+void uvc_req_set_timestamp(void *,uint64_t) {}
+void uvc_req_complete(void *r) { CHECK(!locked); ++static_cast<Req *>(r)->completed; }
+// @QUEUE@
+struct PadVirtualUvcController : IOService {
+    unsigned camForDevice(IOService *dev) { return dev->idx; }
+    int handleControl(void *,unsigned,const UsbSetupPacket *) { return -1; }
+    // @UVC@
+};
+
+// Real streamer sleeps are deterministic injection points between successive
+// transfers. No scheduling changes to the production sensor/consumer threads.
+enum Mode { Close, Reuse, Abort, Suspend, Timeout, Switch, Idle, DuringGrab, AtGate, Unrelated, PipeChange, CloseInFlight, SuspendInFlight, RecycleReq };
+bool replay(Mode mode) {
+    start();
+    frame(201);
+    IOLock q;
+    PadVirtualUvcController c;
+    c.qLock=&q;
+    c.yuy2Buf=dst;
+    c.streamerRunning=true;
+    int firstPipe, secondPipe;
+    Req first, second, queued, refused;
+    auto submit = [&](Req &r, void *pipe, unsigned cam=0) {
+        r.pipe=pipe;
+        r.device.idx=cam;
+        return c.HC_IO_GATED(&r);
+    };
+    CHECK(!submit(first,&firstPipe));
+    bool aborting=mode==DuringGrab || mode==AtGate || mode==CloseInFlight ||
+                  mode==SuspendInFlight || mode==RecycleReq;
+    bool recycled=false;
+    if (aborting) {
+        CHECK(!submit(queued,&firstPipe));
+        auto cancel=[&] {
+            if (mode==CloseInFlight) c.HC_CLOSE_PIPE_GATED(&firstPipe);
+            else if (mode==SuspendInFlight) {
+                c.HC_SUSPEND_PIPES_GATED(nullptr);
+                c.HC_RESUME_PIPES_GATED(nullptr);
+            } else c.HC_ABORT_PIPE_GATED(&firstPipe,-17,nullptr);
+            if (mode==RecycleReq && first.completed==1 && first.status==-17) {
+                recycled=true;
+                first=Req{};
+                frame(203);
+                CHECK(!submit(first,&firstPipe));
+            }
+        };
+        if (mode==DuringGrab) onConvert=cancel;
+        else beforeGate=cancel;
+    }
+    bool resumed=false, injected=false, refusedOk=true;
+    onIdle=[&] {
+        if (injected) { c.streamerStop=true; return 0; }
+        now+=100000000;
+        if (mode==Idle && !resumed) { resumed=true; return THREAD_TIMED_OUT; }
+        injected=true;
+        if (mode==Close || mode==Reuse || mode==Timeout) c.HC_CLOSE_PIPE_GATED(&firstPipe);
+        if (mode==Abort) c.HC_ABORT_PIPE_GATED(&firstPipe,0,nullptr);
+        if (mode==Unrelated) c.HC_CLOSE_PIPE_GATED(&secondPipe);
+        if (mode==Suspend) {
+            c.HC_SUSPEND_PIPES_GATED(nullptr);
+            refusedOk=submit(refused,&firstPipe)!=0;
+            c.HC_RESUME_PIPES_GATED(nullptr);
+        }
+        if (mode==Switch || mode==Idle)
+            onSleep=[] { while (!polls.load()) std::this_thread::yield(); frame(202); };
+        else if (mode!=Timeout && !aborting) frame(202);
+        CHECK(!submit(second,(mode==Close || mode==PipeChange) ? &secondPipe : &firstPipe,mode==Switch));
+        return 0;
+    };
+    c.bulkStreamerLoop();
+    onIdle=nullptr;
+    CHECK(!wl.refs && !powered && first.completed==1 && second.completed==1);
+    const int cancelStatus=(mode==CloseInFlight || mode==SuspendInFlight) ? kIOReturnAborted : -17;
+    if (mode==RecycleReq) return recycled && first.status==0 && first.buf.tag==203 &&
+        first.buf.writes==2 && queued.completed==1 && !queued.bytes;
+    if (aborting) return first.status==cancelStatus && !first.bytes && !first.buf.writes &&
+        queued.completed==1 && queued.status==cancelStatus && !queued.bytes && second.status!=0 && !second.bytes;
+    CHECK(!first.status && first.bytes==65536 && first.buf.tag==201);
+    if (mode==Timeout) return second.status!=0 && !second.bytes && !second.buf.writes;
+    if (mode==Unrelated) return !second.status && first.buf.pts==second.buf.pts;
+    return refusedOk && !second.status && second.bytes==65536 && second.buf.tag==202 &&
+        first.buf.pts!=second.buf.pts;
+}
+bool failedLaunchClean() {
+    IOLock q;
+    PadVirtualUvcController c;
+    c.qLock=&q;
+    int pipe;
+    Req r;
+    r.pipe=&pipe;
+    failThreadStart=true;
+    int rc=c.HC_IO_GATED(&r);
+    failThreadStart=false;
+    return rc!=0 && !c.qCount && !r.completed && !c.streamerRunning;
+}
+// @MAIN@
+    const int delay = std::atoi(scenario);
+    CHECK(delay >= 0 && delay <= 2);
+    unsigned stale = 0, torn = 0, detected = 0;
+    // Inject a delay between programming the address and the simulated writer
+    // using it. The tags are an independent oracle, not driver metadata.
+    unsigned targets[66]{};
+    for (int n = 1; n <= 64; ++n) {
+        event(0x10,0,0);
+        targets[n] = armed;
+        unsigned actual = targets[n > delay ? n-delay : 1];
+        uint8_t *p = dma[actual];
+        p[0] = p[gCam.streamFrameBytes-1] = n;
+        event(8,1,2);
+        CHECK(!grab() && seq == unsigned(n));
+        torn += dst[0] != dst[1];
+        stale += dst[0] != n;
+        detected += dst[1] != n;
+    }
+    CHECK(!torn && detected == stale);
+    // Holding the actual buffer for two frames is a different failure mode
+    // from a delayed destination address, which aliases at depth two.
+    unsigned aged = 0;
+    for (int n = 1; n <= 64; ++n) {
+        frame(n > delay ? n-delay : 0);
+        CHECK(!grab() && seq == unsigned(64+n) && dst[0] == dst[1]);
+        if (n > delay) aged += dst[0] != n;
+    }
+    opd2404_camera_stream_close(kOpdCamCount);
+    printf("address_delay_stale=%u torn=%u last_row_mismatch=%u content_delay_stale=%u "
+           "partial_carry=%d reuse_fresh=%d abort_fresh=%d suspend_fresh=%d timeout_clean=%d "
+           "switch_fresh=%d idle_reopen_fresh=%d grab_cancel=%d gate_cancel=%d "
+           "unrelated_kept=%d pipe_change_fresh=%d close_cancel=%d suspend_cancel=%d req_reuse=%d launch_clean=%d\n",
+           stale,torn,detected,aged,!replay(Close),replay(Reuse),replay(Abort),replay(Suspend),
+           replay(Timeout),replay(Switch),replay(Idle),replay(DuringGrab),replay(AtGate),
+           replay(Unrelated),replay(PipeChange),replay(CloseInFlight),replay(SuspendInFlight),
+           replay(RecycleReq),failedLaunchClean());
+    worker.join();
+}

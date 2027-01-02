@@ -4,12 +4,15 @@
 #include <arm/pmap_public.h>
 #include <kern/backtrace.h>
 #include <kern/thread_call.h>
+#include <machine/machine_routines.h>
 #include <sys/msgbuf.h>
 #include "PadGunyahWatchdog.h"
 #include "PadQualcommScm.h"
 #include "PadA750Progress.h"
+#include "PadSleepTrace.h"
 
 extern "C" struct msgbuf *msgbufp;
+extern "C" int get_preemption_level(void);
 extern "C" int opd2404_nvram_slot_write(unsigned slot, const void *page4k, bool emergency);
 extern "C" int opd2404_nvram_panic_write(const void *page4k);
 extern "C" volatile uint32_t native_aks_opens __attribute__((weak_import));
@@ -669,6 +672,219 @@ struct PadBootTraceSample {
     char text[4096 - 32];
 };
 static_assert(sizeof(PadBootTraceSample) == 4096, "OPD2404 trace must fit one UFS sector");
+
+static pad_sleep_trace::Page gSleepTracePage;
+static pad_sleep_trace::Page gSleepTraceFlushBuf;
+static volatile uint32_t gSleepTraceEnabled = 0;
+// Leaf spinlock protecting in-memory gSleepTracePage; always acquired with
+// interrupts disabled so frozen S2idle / IRQ paths never deadlock or drop events.
+static volatile uint32_t gSleepTraceLock = 0;
+// Sleepable mutex serializing blocking UFS NVRAM slot-16 reads/writes and
+// gSleepTraceFlushBuf; strictly gated on schedulable context (interrupts enabled,
+// not in interrupt context, preemption_level == 0). Lock order: gSleepTraceIoLock
+// -> (IRQs disabled + gSleepTraceLock) or -> UFS gSlotLock.
+static IOLock *gSleepTraceIoLock = nullptr;
+static pad_sleep_trace::Page gSleepTracePrevPage;
+static volatile uint32_t gSleepTracePrevLoaded = 0;
+static volatile uint32_t gSleepTracePrevValid = 0;
+static volatile uint32_t gSleepTraceLockedPrev = 0;
+static volatile uint64_t gSleepTraceBootToken = 0;
+
+static uint32_t padSleepTraceUptimeMs()
+{
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return static_cast<uint32_t>(ns / 1000000ULL);
+}
+
+static bool padSleepTraceSpinAcquire(volatile uint32_t *lock)
+{
+    for (unsigned i = 0; i < 200000u; ++i) {
+        if (__atomic_exchange_n(lock, 1u, __ATOMIC_ACQUIRE) == 0u) return true;
+        __asm__ volatile("yield" ::: "memory");
+    }
+    return false;
+}
+
+static IOLock *padEnsureSleepTraceIoLock()
+{
+    IOLock *l = __atomic_load_n(&gSleepTraceIoLock, __ATOMIC_ACQUIRE);
+    if (l) return l;
+    if (!ml_get_interrupts_enabled() || ml_at_interrupt_context() || get_preemption_level() != 0) {
+        return nullptr;
+    }
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *empty = nullptr;
+    if (!__atomic_compare_exchange_n(&gSleepTraceIoLock, &empty, fresh, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOLockFree(fresh);
+        return empty;
+    }
+    return fresh;
+}
+
+// Read NVRAM slot 16 once at boot BEFORE any new trace write so an unfinished
+// sleep trace from a hung previous boot is NEVER overwritten on reboot.
+extern "C" void opd2404_sleep_trace_preserve_prev(void)
+{
+    if (__atomic_load_n(&gSleepTracePrevLoaded, __ATOMIC_ACQUIRE)) return;
+    if (!ml_get_interrupts_enabled() || ml_at_interrupt_context() || get_preemption_level() != 0 ||
+        !gHost.ready || gHost.poisoned || gHostPanic || !padNvramLayoutValid()) {
+        return;
+    }
+    IOLock *ioLock = padEnsureSleepTraceIoLock();
+    if (!ioLock) return;
+    IOLockLock(ioLock);
+    if (!__atomic_load_n(&gSleepTracePrevLoaded, __ATOMIC_ACQUIRE)) {
+        PadUfsUse use;
+        if (use.admitted && gHost.ready && !gHost.poisoned && !gHostPanic) {
+            pad_sleep_trace::Page tmp{};
+            if (hostRead4k(0, gPadNvramFirst + pad_sleep_trace::kNvramSlot, 1, &tmp) == kIOReturnSuccess &&
+                pad_sleep_trace::validPage(tmp)) {
+                memcpy(&gSleepTracePrevPage, &tmp, sizeof(tmp));
+                __atomic_store_n(&gSleepTracePrevValid, 1u, __ATOMIC_RELEASE);
+                if ((tmp.flags & pad_sleep_trace::kFlagInProgress) != 0u) {
+                    __atomic_store_n(&gSleepTraceLockedPrev, 1u, __ATOMIC_RELEASE);
+                }
+            }
+            __atomic_store_n(&gSleepTracePrevLoaded, 1u, __ATOMIC_RELEASE);
+        }
+    }
+    IOLockUnlock(ioLock);
+}
+
+extern "C" void opd2404_sleep_trace_record(uint16_t step, uint32_t arg0, uint32_t arg1, uint32_t arg2, bool flushNow)
+{
+    if (!__atomic_load_n(&gSleepTraceEnabled, __ATOMIC_ACQUIRE)) return;
+    const uint32_t upMs = padSleepTraceUptimeMs();
+    const boolean_t prevIrq = ml_set_interrupts_enabled(FALSE);
+    const uint16_t cpu = static_cast<uint16_t>(ml_get_cpu_number_local() & 0xffff);
+    if (!padSleepTraceSpinAcquire(&gSleepTraceLock)) {
+        ml_set_interrupts_enabled(prevIrq);
+        return;
+    }
+    pad_sleep_trace::appendEvent(gSleepTracePage, upMs, step, cpu, arg0, arg1, arg2);
+    const bool lockedPrev = __atomic_load_n(&gSleepTraceLockedPrev, __ATOMIC_ACQUIRE) != 0u;
+    __atomic_store_n(&gSleepTraceLock, 0u, __ATOMIC_RELEASE);
+    ml_set_interrupts_enabled(prevIrq);
+
+    // Blocking UFS flush (and its sleepable IOLock) is strictly forbidden unless
+    // the caller is in a fully schedulable thread context.
+    const bool canFlush = flushNow && !lockedPrev && prevIrq &&
+                          !ml_at_interrupt_context() && get_preemption_level() == 0 &&
+                          gHost.ready && !gHost.poisoned && !gHostPanic &&
+                          padNvramLayoutValid();
+    if (!canFlush) return;
+
+    IOLock *ioLock = padEnsureSleepTraceIoLock();
+    if (!ioLock) return;
+    IOLockLock(ioLock);
+    if (!__atomic_load_n(&gSleepTraceLockedPrev, __ATOMIC_ACQUIRE)) {
+        const boolean_t snapIrq = ml_set_interrupts_enabled(FALSE);
+        const bool snapped = padSleepTraceSpinAcquire(&gSleepTraceLock);
+        if (snapped) {
+            memcpy(&gSleepTraceFlushBuf, &gSleepTracePage, sizeof(gSleepTraceFlushBuf));
+            __atomic_store_n(&gSleepTraceLock, 0u, __ATOMIC_RELEASE);
+        }
+        ml_set_interrupts_enabled(snapIrq);
+        if (snapped) {
+            pad_sleep_trace::sealForWrite(gSleepTraceFlushBuf);
+            (void)opd2404_nvram_slot_write(pad_sleep_trace::kNvramSlot, &gSleepTraceFlushBuf, false);
+        }
+    }
+    IOLockUnlock(ioLock);
+}
+
+extern "C" void opd2404_sleep_trace_enable(uint32_t stageCap)
+{
+    opd2404_sleep_trace_preserve_prev();
+    if (__atomic_load_n(&gSleepTraceEnabled, __ATOMIC_ACQUIRE)) return;
+    uint64_t cnt = 0;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(cnt));
+    uint64_t token = cnt ^ (mach_absolute_time() << 13) ^ 0x534c505452430001ULL;
+    if (!token) token = 0x534c505452430001ULL;
+    const boolean_t prevIrq = ml_set_interrupts_enabled(FALSE);
+    if (!padSleepTraceSpinAcquire(&gSleepTraceLock)) {
+        ml_set_interrupts_enabled(prevIrq);
+        return;
+    }
+    bool didInit = false;
+    if (!__atomic_load_n(&gSleepTraceEnabled, __ATOMIC_ACQUIRE)) {
+        pad_sleep_trace::initPage(gSleepTracePage, token, stageCap);
+        __atomic_store_n(&gSleepTraceBootToken, token, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSleepTraceEnabled, 1u, __ATOMIC_RELEASE);
+        didInit = true;
+    }
+    __atomic_store_n(&gSleepTraceLock, 0u, __ATOMIC_RELEASE);
+    ml_set_interrupts_enabled(prevIrq);
+    if (didInit) {
+        // Record boot_armed in memory only; never overwrite slot 16 until an actual
+        // sleep cycle starts (and never overwrite an unfinished previous-boot trace).
+        opd2404_sleep_trace_record(pad_sleep_trace::kBootArmed, stageCap, 0u, 0u, false);
+    }
+}
+
+extern "C" int opd2404_sleep_trace_read(char *out, size_t size)
+{
+    if (!out || size < 2) return EINVAL;
+    out[0] = '\0';
+    PadUfsUse use;
+    if (!use.admitted) return EBUSY;
+    if (!gHost.ready || gHost.poisoned || gHostPanic || !padNvramLayoutValid()) return EIO;
+    opd2404_sleep_trace_preserve_prev();
+    auto *raw = static_cast<uint8_t *>(IOMallocZero(4096));
+    if (!raw) return ENOMEM;
+
+    size_t used = 0;
+    auto append = [&](const char *s) {
+        if (!s || used + 1 >= size) return;
+        const size_t n = strnlen(s, size - used - 1);
+        memcpy(out + used, s, n);
+        used += n;
+        out[used] = '\0';
+    };
+
+    int result = EIO;
+    if (__atomic_load_n(&gSleepTraceLockedPrev, __ATOMIC_ACQUIRE)) {
+        append("prev_boot_unfinished_nvram:\n");
+        pad_sleep_trace::formatPage(gSleepTracePrevPage, __atomic_load_n(&gSleepTraceBootToken, __ATOMIC_ACQUIRE), 48u, append);
+    }
+    if (hostRead4k(0, gPadNvramFirst + pad_sleep_trace::kNvramSlot, 1, raw) == kIOReturnSuccess) {
+        const auto *page = reinterpret_cast<const pad_sleep_trace::Page *>(raw);
+        pad_sleep_trace::formatPage(*page, __atomic_load_n(&gSleepTraceBootToken, __ATOMIC_ACQUIRE), 48u, append);
+        result = 0;
+    }
+
+    auto checkSample = [&](unsigned slot, const char *label, const char *magic) {
+        memset(raw, 0, 4096);
+        if (hostRead4k(0, gPadNvramFirst + slot, 1, raw) != kIOReturnSuccess) return;
+        const auto *p = reinterpret_cast<const PadBootTraceSample *>(raw);
+        char line[256];
+        if (memcmp(p->magic, magic, 8) != 0 || !p->token || !p->textBytes || p->textBytes > sizeof(p->text)) {
+            snprintf(line, sizeof(line), "%s: none\n", label);
+            append(line);
+            return;
+        }
+        char snip[160];
+        const unsigned n = p->textBytes < sizeof(snip) - 1 ? p->textBytes : static_cast<unsigned>(sizeof(snip) - 1);
+        for (unsigned i = 0; i < n; ++i) {
+            const unsigned char c = static_cast<unsigned char>(p->text[i]);
+            snip[i] = (c >= 32 && c < 127) ? static_cast<char>(c) : ' ';
+        }
+        snip[n] = '\0';
+        snprintf(line, sizeof(line), "%s: valid=1 seq=%u token=0x%llx text=\"%s\"\n",
+                 label, p->sequence, static_cast<unsigned long long>(p->token), snip);
+        append(line);
+    };
+    if (result == 0) {
+        checkSample(3u, "nvram_panic", "PADBTPAN");
+        checkSample(8u, "nvram_halt", "PADBTHLT");
+    }
+
+    IOFree(raw, 4096);
+    return result;
+}
 
 struct PadBootFrameChunk {
     char magic[8];
@@ -2152,6 +2368,10 @@ extern "C" int opd2404_watchdog_arm_sec(int seconds)
     return 0;
 }
 
+static volatile uint32_t gWdtLastTickOk = 1u;
+static uint32_t gWdtS2IdleActive, gWdtS2SavedArmed, gWdtS2SavedCpuCheck, gWdtS2HwVerified;
+static volatile uint32_t gWdtS2GunyahExpected = 0u;
+
 extern "C" void opd2404_wdt_sleep_tick(void)
 {
     // IRQ-safe pet of Layer 0 (PMK8550 40s PMIC WDT), Layer 1 (ArmCpu per-core timer WDT),
@@ -2159,17 +2379,39 @@ extern "C" void opd2404_wdt_sleep_tick(void)
     if (&armcpu_wdt_last_pet_cnt) {
         __atomic_store_n(&armcpu_wdt_last_pet_cnt, PadGunyahWatchdog::counter(), __ATOMIC_RELEASE);
     }
+    bool pmicAttempted = false, pmicOk = false;
     if (padPmicWdtUsable()) {
+        pmicAttempted = true;
         if (padPmicSpmiAcquire(true)) {
             if (padPmicSpmiWrite8Raw(kPmicRegWdPet, 0x01u)) {
                 __atomic_add_fetch(&gPmicWdtPets, 1u, __ATOMIC_RELAXED);
+                pmicOk = true;
             }
             padPmicSpmiRelease();
         }
     }
-    if (PadGunyahWatchdog::refresh()) {
+    const auto gunyahBefore = PadGunyahWatchdog::queryEnabled();
+    const bool gunyahExpected = __atomic_load_n(&gWdtS2GunyahExpected, __ATOMIC_ACQUIRE) != 0u;
+    bool gunyahOk = false;
+    if (gunyahBefore == PadGunyahWatchdog::QueryStatus::kEnabled) {
+        gunyahOk = (PadGunyahWatchdog::call(0x86000007) == 0);
+    } else if (gunyahBefore == PadGunyahWatchdog::QueryStatus::kError && gunyahExpected) {
+        // Status query failed while Gunyah WDT was armed at sleep entry: attempt a
+        // best-effort refresh SMC for safety, but still report failure (gunyahOk=false).
+        (void)PadGunyahWatchdog::call(0x86000007);
+    }
+    if (gunyahOk) {
         __atomic_add_fetch(&padWatchdogRefreshes, 1, __ATOMIC_RELAXED);
     }
+    const bool ok = PadGunyahWatchdog::evalSleepTickOk(
+        pmicAttempted, pmicOk, gunyahExpected, gunyahBefore, gunyahOk);
+    __atomic_store_n(&gWdtLastTickOk, ok ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" bool opd2404_wdt_sleep_tick_checked(void)
+{
+    opd2404_wdt_sleep_tick();
+    return __atomic_load_n(&gWdtLastTickOk, __ATOMIC_ACQUIRE) != 0u;
 }
 
 // A missed disable leaves a 40 s deadline in a sleep with no periodic tick.
@@ -2186,6 +2428,64 @@ static void padPmicWdtSleepEnable(bool enable)
         if (verified && (!enable || programmed)) return;
     }
     __atomic_add_fetch(&gPmicWdtErrors, 1u, __ATOMIC_RELAXED);
+}
+
+extern "C" bool opd2404_wdt_s2idle_hw_verified(void)
+{
+    return __atomic_load_n(&gWdtS2HwVerified, __ATOMIC_ACQUIRE) != 0u;
+}
+
+// S2idle (M2/M3) WDT guard: pause ONLY Layer 1 software timer WDT while CPUs are
+// frozen; keep Gunyah 28s WDT and PMK8550 40s PMIC hardware WDT ARMED and pet
+// them on every <=10s wake quantum so a hang can never stay wedged in black screen.
+extern "C" void opd2404_wdt_s2idle_prepare(void)
+{
+    if (__atomic_exchange_n(&gWdtS2IdleActive, 1u, __ATOMIC_ACQ_REL)) return;
+    __atomic_store_n(&gWdtS2HwVerified, 0u, __ATOMIC_RELEASE);
+    if (&armcpu_wdt_armed) gWdtS2SavedArmed = __atomic_exchange_n(&armcpu_wdt_armed, 0u, __ATOMIC_ACQ_REL);
+    if (&armcpu_wdt_cpu0_check) gWdtS2SavedCpuCheck = __atomic_exchange_n(&armcpu_wdt_cpu0_check, 0u, __ATOMIC_ACQ_REL);
+    auto gunyahStatus = PadGunyahWatchdog::queryEnabled();
+    if (gunyahStatus == PadGunyahWatchdog::QueryStatus::kDisabled) {
+        (void)PadGunyahWatchdog::call(0x86000008, 28000, 32000);
+        (void)PadGunyahWatchdog::call(0x86000005, 3);
+        gunyahStatus = PadGunyahWatchdog::queryEnabled();
+    }
+    const uint32_t pmicErrBefore = __atomic_load_n(&gPmicWdtErrors, __ATOMIC_RELAXED);
+    const bool pmicUsable = padPmicWdtUsable();
+    if (pmicUsable) padPmicWdtSleepEnable(true);
+    const bool pmicArmed = pmicUsable && (__atomic_load_n(&gPmicWdtErrors, __ATOMIC_RELAXED) == pmicErrBefore);
+    const bool gunyahArmed = (gunyahStatus == PadGunyahWatchdog::QueryStatus::kEnabled);
+    // Preserve Gunyah WDT expectation across sleep so a mid-sleep SMC status-query
+    // error can never be misclassified as "Gunyah disabled".
+    const bool gunyahExpected = gunyahArmed ||
+        (gunyahStatus == PadGunyahWatchdog::QueryStatus::kError &&
+         __atomic_load_n(&padWatchdogRefreshes, __ATOMIC_RELAXED) > 0);
+    __atomic_store_n(&gWdtS2GunyahExpected, gunyahExpected ? 1u : 0u, __ATOMIC_RELEASE);
+    const bool tickOk = opd2404_wdt_sleep_tick_checked();
+    __atomic_store_n(&gWdtS2HwVerified, (tickOk && (pmicArmed || gunyahArmed)) ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" void opd2404_wdt_s2idle_resume(void)
+{
+    if (!__atomic_exchange_n(&gWdtS2IdleActive, 0u, __ATOMIC_ACQ_REL)) return;
+    __atomic_store_n(&gWdtS2HwVerified, 0u, __ATOMIC_RELEASE);
+    opd2404_wdt_sleep_tick();
+    __atomic_store_n(&gWdtS2GunyahExpected, 0u, __ATOMIC_RELEASE);
+    const uint64_t now = PadGunyahWatchdog::counter();
+    if (&armcpu_wdt_last_pet_cnt) __atomic_store_n(&armcpu_wdt_last_pet_cnt, now, __ATOMIC_RELEASE);
+    if (&armcpu_wdt_cpu0_cnt) __atomic_store_n(&armcpu_wdt_cpu0_cnt, now, __ATOMIC_RELEASE);
+    if (&armcpu_wdt_core_cnt) {
+        for (unsigned c = 0; c < 8u; ++c) {
+            __atomic_store_n(&armcpu_wdt_core_cnt[c], now, __ATOMIC_RELEASE);
+        }
+    }
+    // Rebaseline userspace watchdogd last-extend timestamp so sleeps >90s
+    // never trip watchdogd-stalled-90s immediately upon wake.
+    if (__atomic_load_n(&opd2404_watchdog_last_extend_tick, __ATOMIC_ACQUIRE) != 0ULL) {
+        __atomic_store_n(&opd2404_watchdog_last_extend_tick, now, __ATOMIC_RELEASE);
+    }
+    if (&armcpu_wdt_cpu0_check) __atomic_store_n(&armcpu_wdt_cpu0_check, gWdtS2SavedCpuCheck, __ATOMIC_RELEASE);
+    if (&armcpu_wdt_armed) __atomic_store_n(&armcpu_wdt_armed, gWdtS2SavedArmed, __ATOMIC_RELEASE);
 }
 
 static uint32_t gWdtSleepActive, gWdtSavedArmed, gWdtSavedCpuCheck;
@@ -2945,6 +3245,7 @@ static void padEnsureBoardDevicesStarted(void)
 
 extern "C" void native_ufs_pad_start_boot_trace(void)
 {
+    (void)padEnsureSleepTraceIoLock();
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("opd2404-boot-trace", &enabled, sizeof(enabled)) || enabled != 1) {
         padEnsureWatchdogStarted();

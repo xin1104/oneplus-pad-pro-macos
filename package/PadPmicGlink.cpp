@@ -29,12 +29,20 @@ void qcom_dwc3_otg_hint(int) __attribute__((weak_import));
 void qcom_dwc3_altmode(uint16_t, uint8_t, uint8_t, uint8_t, uint32_t, uint32_t, uint32_t, uint32_t) __attribute__((weak_import));
 void opd2404_dp_altmode_notify(uint16_t, uint8_t, uint8_t, uint8_t, uint32_t, uint32_t, uint32_t, uint32_t) __attribute__((weak_import));
 bool qcom_ucsi_power_source(void) __attribute__((weak_import));
+bool opd2404_system_sleep_in_progress(void);
+bool opd2404_usb_port_ready(void) __attribute__((weak_import));
+uint32_t qcom_ucsi_resume_scan(uint8_t *) __attribute__((weak_import));
+bool qcom_ucsi_can_pause(void) __attribute__((weak_import));
 uint32_t qcom_ucsi_start(uint8_t *) __attribute__((weak_import));
 uint32_t qcom_ucsi_receive(const uint8_t *, uint32_t, uint8_t *) __attribute__((weak_import));
 uint32_t qcom_ucsi_tick(uint8_t *) __attribute__((weak_import));
 bool qcom_ucsi_polling(void) __attribute__((weak_import));
+bool qcom_ucsi_failed(void) __attribute__((weak_import));
+uint32_t qcom_ucsi_recover(uint8_t *) __attribute__((weak_import));
 uint32_t qcom_ucsi_request_data_host(uint8_t *) __attribute__((weak_import));
+int qcom_ucsi_data_host(void) __attribute__((weak_import));
 bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
+bool qcom_ucsi_phys_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
 bool qcom_ucsi_ready(void) __attribute__((weak_import));
 bool opd2404_usb_active(void) __attribute__((weak_import));
 bool opd2404_usb_device_enumerated(void) __attribute__((weak_import));
@@ -93,7 +101,15 @@ constexpr Property properties[] = {{kUsbGet,0},{kBatteryGet,0},{kBatteryGet,2},{
     {kUsbGet,kUsbPropOtgVbusEn}};
 static_assert(sizeof(properties) / sizeof(properties[0]) == FieldCount, "battery field count");
 static_assert(kOwner == PadBatteryGauge::request[0]);
+struct DeferredAltmode {
+    bool pending, valid;
+    uint16_t svid;
+    uint8_t port, orientation, mux;
+    uint32_t generation, w[4];
+};
+
 struct Session {
+    DeferredAltmode alt;
     QcomGlink link;
     uint8_t buffers[8 * 1024];
     uint8_t *audioBuffers;
@@ -156,7 +172,9 @@ struct Session {
     uint32_t ucsiTxLen;
     bool ucsiNeedStart;
     uint64_t ucsiStartTime;
-    uint32_t lastUcsiGen, lastUcsiStatus;
+    uint32_t lastUcsiGen, lastUcsiStatus, lastUcsiPhysGen;
+    uint32_t ucsiRecoveries;
+    uint64_t nextUcsiRecover;
     bool altmodeNeedEnable;
     bool altmodeEnableAcked;
     uint8_t altmodeEnableRetries;
@@ -171,7 +189,7 @@ struct Session {
     uint32_t altmodeOtherRxCount;
     uint32_t altmodeLastOp;
     uint32_t altmodeLastTxSubcmd;
-    bool altmodeNeedAck;
+    uint32_t altmodeNeedAck;
     uint32_t altmodeAckPort;
     uint64_t nextUcsiTick;
     // UniXNU-sheng PR #290: one-shot UCSI SET_UOR(DFP) for PD-Source UFP single-cable DP monitors.
@@ -240,6 +258,16 @@ volatile int otgEnabled = 1;
 volatile int heatOffEnabled = 1; // boot argument opd2404-heat-off=0 disables emergency thermal shutdown
 unsigned started;
 int step;
+// Called at the top of a worker iteration with glinkLock held, before
+// SMP2P or GLINK I/O. PM cannot acknowledge pause on the worker's behalf.
+static void confirmGlinkPause(Session *s) {
+    if (s->prepareSleep && s->sleepSafe && !s->waiting && !s->cmdWaiting &&
+        !s->cursor && s->cmdHead == s->cmdTail && !s->ucsiTxLen && !s->altmodeNeedAck &&
+        (!qcom_ucsi_can_pause || qcom_ucsi_can_pause()) &&
+        !s->chg.otgRequested && !s->chg.otgConfirmed && s->vbusBoostApplied != 1)
+        glinkPaused = true;
+}
+
 void phase(int value) { __atomic_store_n(&step, value, __ATOMIC_RELEASE); }
 
 OSSharedPtr<IOMemoryMap> window(uint64_t address, size_t size) {
@@ -1292,7 +1320,8 @@ void state(void *ctx, QcomGlinkChannel *, int up) {
     s->altmodeOtherRxCount = 0;
     s->altmodeLastOp = 0;
     s->altmodeLastTxSubcmd = 0;
-    s->altmodeNeedAck = false;
+    s->altmodeNeedAck = 0;
+    s->alt = {};
     s->nextUcsiTick = 0;
     s->dpUorArmed = false;
     s->dpUorSentGen = 0;
@@ -1304,7 +1333,9 @@ void state(void *ctx, QcomGlinkChannel *, int up) {
         PE_parse_boot_argn("dp-uor", &v, sizeof(v));
         s->dpUorEnabled = (v != 0u);
     }
-    s->lastUcsiGen = s->lastUcsiStatus = 0;
+    s->lastUcsiGen = s->lastUcsiStatus = s->lastUcsiPhysGen = 0;
+    s->ucsiRecoveries = 0;
+    s->nextUcsiRecover = 0;
     s->otgInitPending = (up != 0);
     s->otgRearmPending = false;
     s->otgApplied = -1;
@@ -1343,6 +1374,61 @@ void chargeSetAck(Session *s, bool ok)
     }
 }
 
+// Runs on the GLINK owner under glinkLock. Protocol ACKs never depend on
+// AP clocks. Coalesce hardware work until the connector has been refreshed.
+static bool portReady() {
+    return !opd2404_system_sleep_in_progress() &&
+           (!opd2404_usb_port_ready || opd2404_usb_port_ready());
+}
+
+static bool ucsiPhysConnection(uint32_t *gen, uint32_t *status) {
+    // Never fall back to logical qcom_ucsi_connection() (which bumps on same-cable PD role changes).
+    // When physical generation is unavailable, deferred delivery requests a fresh PAN instead.
+    return qcom_ucsi_phys_connection && qcom_ucsi_phys_connection(gen, status);
+}
+
+static void deliverAltmode(Session *s, bool deferred) {
+    auto &a = s->alt;
+    if (!a.pending || !portReady()) return;
+    a.pending = false;
+    if (deferred) {
+        uint32_t generation = 0, status = 0;
+        if (!a.valid || !ucsiPhysConnection(&generation, &status) ||
+            generation != a.generation || !(status & (1u << 19))) {
+            // Do not replay an old HPD/CC route onto another cable. Ask for
+            // a fresh PAN indication and invalidate any previously cached HPD.
+            if (opd2404_dp_altmode_notify) opd2404_dp_altmode_notify(0, a.port, 0, 0, 0, 0, 0, 0);
+            s->altmodeNeedEnable = true;
+            a = {};
+            return;
+        }
+    }
+    if (qcom_dwc3_altmode)
+        qcom_dwc3_altmode(a.svid, a.port, a.orientation, a.mux, a.w[0], a.w[1], a.w[2], a.w[3]);
+    if (opd2404_dp_altmode_notify)
+        opd2404_dp_altmode_notify(a.svid, a.port, a.orientation, a.mux, a.w[0], a.w[1], a.w[2], a.w[3]);
+    if (qcom_dwc3_orientation) qcom_dwc3_orientation(a.orientation <= 1 ? int(a.orientation) : -1, a.mux);
+}
+
+static void queueAltmode(Session *s, uint16_t svid, uint8_t port, uint8_t ori, uint8_t mux,
+                         uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    ++s->altmodeRxCount;
+    s->altmodeAckPort = port;
+    // This board has a single PAN port. Keep an ACK for each indication,
+    // even when hardware work for several notifications is coalesced.
+    if (s->altmodeNeedAck < UINT32_MAX) ++s->altmodeNeedAck;
+    uint32_t gen = 0, status = 0;
+    const bool valid = ucsiPhysConnection(&gen, &status);
+    auto &a = s->alt;
+    if (a.pending && a.valid && valid && a.generation == gen && a.port == port &&
+        a.svid == svid && a.orientation == ori && a.mux == mux && (w2 & 0x40u)) {
+        w2 |= a.w[2] & 0x80u; // preserve a coalesced HPD IRQ on the same route
+        if (!(a.w[2] & 0x40u)) w2 |= 0x80u; // preserve a coalesced HPD low->high drop on same dock
+    }
+    a = {true, valid, svid, port, ori, mux, gen, {w0, w1, w2, w3}};
+    deliverAltmode(s, false);
+}
+
 // The official oplus_ap_init_adsp_gague sends this once when the service opens.
 constexpr Property gaugeInit{0x31, 38};  // BATT_ADSP_GAUGE_INIT
 void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes) {
@@ -1367,6 +1453,30 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
                     s->chg.otgRequested = s->chg.otgConfirmed = 0;
                     if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
                 }
+            }
+            uint32_t physGen = 0, physStatus = 0;
+            if (ucsiPhysConnection(&physGen, &physStatus)) {
+                const bool physChanged = physGen != s->lastUcsiPhysGen;
+                const bool detached = !(physStatus & (1u << 19));
+                // Bind an already-delivered early AltMode route (received before the first
+                // UCSI status read) to the initial physical connection generation so a later
+                // detach still invalidates it without wiping the active display on boot.
+                if (!detached && !s->alt.pending && !s->alt.valid && s->alt.svid != 0u) {
+                    s->alt.valid = true;
+                    s->alt.generation = physGen;
+                }
+                // No PAN notification is guaranteed on detach. Revalidate the previous
+                // route only on physical detach or connection-generation change, never on
+                // same-cable PD role/AltMode bit transitions.
+                if ((physChanged || detached) && s->alt.valid &&
+                    (detached || s->alt.generation != physGen))
+                    s->alt.pending = true;
+                s->lastUcsiPhysGen = physGen;
+            } else if (!qcom_ucsi_phys_connection && s->alt.svid != 0u &&
+                       s->lastUcsiGen != 0u && !(s->lastUcsiStatus & (1u << 19))) {
+                // Without physical generation, still clear DP on an observed physical detach
+                // (never on initial lastUcsiStatus==0 before the first valid UCSI status read).
+                s->alt.pending = true;
             }
             if (s->pumpAttempt) {
                 if (!&qcom_ucsi_connection || !qcom_ucsi_connection(&gen,&status) ||
@@ -1397,24 +1507,14 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
             uint32_t w[4] = {};
             const uint32_t copyLen = bytes > 28 ? 16u : (bytes - 12u);
             memcpy(w, data + 12, copyLen);
-            ++s->altmodeRxCount;
-            if (qcom_dwc3_altmode) qcom_dwc3_altmode(svid, portIdx, ori, mux, w[0], w[1], w[2], w[3]);
-            if (opd2404_dp_altmode_notify) opd2404_dp_altmode_notify(svid, portIdx, ori, mux, w[0], w[1], w[2], w[3]);
-            if (qcom_dwc3_orientation) qcom_dwc3_orientation(ori <= 1 ? static_cast<int>(ori) : -1, mux);
-            s->altmodeAckPort = portIdx;
-            s->altmodeNeedAck = true;
+            queueAltmode(s, svid, portIdx, ori, mux, w[0], w[1], w[2], w[3]);
         } else if (op == 0x13u && bytes >= 16) { // USBC_SC8180X_NOTIFY_IND fallback
             uint32_t notif = 0;
             memcpy(&notif, data + 12, 4);
             const uint8_t portIdx = static_cast<uint8_t>(notif & 0xffu);
             const uint8_t ori = static_cast<uint8_t>((notif >> 8) & 0xffu);
             const uint8_t mux = static_cast<uint8_t>((notif >> 16) & 0xffu);
-            ++s->altmodeRxCount;
-            if (qcom_dwc3_altmode) qcom_dwc3_altmode(svid, portIdx, ori, mux, notif, 0u, 0u, 0u);
-            if (opd2404_dp_altmode_notify) opd2404_dp_altmode_notify(svid, portIdx, ori, mux, notif, 0u, 0u, 0u);
-            if (qcom_dwc3_orientation) qcom_dwc3_orientation(ori <= 1 ? static_cast<int>(ori) : -1, mux);
-            s->altmodeAckPort = portIdx;
-            s->altmodeNeedAck = true;
+            queueAltmode(s, svid, portIdx, ori, mux, notif, 0u, 0u, 0u);
         } else {
             ++s->altmodeOtherRxCount;
         }
@@ -1674,6 +1774,7 @@ int run(Session *s) {
     uint8_t pumpCompactCycle = 0;
     for (;;) {
         IOLockLock(glinkLock);
+        confirmGlinkPause(s);
         while (glinkPaused) IOLockSleep(glinkLock,&glinkPaused,THREAD_UNINT);
         IOLockUnlock(glinkLock);
         if (!peer.in) {
@@ -1753,7 +1854,31 @@ int run(Session *s) {
                 const uint32_t n = qcom_ucsi_start(s->ucsiTx);
                 if (n && n <= sizeof(s->ucsiTx)) s->ucsiTxLen = n;
                 s->ucsiNeedStart = false;
+                s->ucsiRecoveries = 0;
+                s->nextUcsiRecover = 0;
             }
+            if (!s->ucsiTxLen && qcom_ucsi_failed && qcom_ucsi_failed()) {
+                if (qcom_ucsi_recover && s->ucsiRecoveries < 5u) {
+                    if (s->nextUcsiRecover == 0) {
+                        clock_interval_to_deadline(500u << s->ucsiRecoveries, kMillisecondScale, &s->nextUcsiRecover);
+                    } else if (now >= s->nextUcsiRecover) {
+                        const uint32_t n = qcom_ucsi_recover(s->ucsiTx);
+                        if (n && n <= sizeof(s->ucsiTx)) {
+                            s->ucsiTxLen = n;
+                            ++s->ucsiRecoveries;
+                            s->nextUcsiRecover = 0;
+                        }
+                    }
+                }
+            } else if (qcom_ucsi_ready && qcom_ucsi_ready()) {
+                s->ucsiRecoveries = 0;
+                s->nextUcsiRecover = 0;
+            }
+            if (!s->ucsiTxLen && qcom_ucsi_resume_scan) {
+                const uint32_t n = qcom_ucsi_resume_scan(s->ucsiTx);
+                if (n && n <= sizeof(s->ucsiTx)) s->ucsiTxLen = n;
+            }
+            deliverAltmode(s, true);
             if (s->ucsiTxLen) {
                 if (qcom_glink_send(&s->link, channel, s->ucsiTx, s->ucsiTxLen) == QcomGlinkOk) {
                     s->ucsiTxLen = 0;
@@ -1794,12 +1919,12 @@ int run(Session *s) {
             } else if (s->altmodeNeedAck) {
                 uint32_t req[6] = {kAltmodeOwner, 1u, 0x15u, 0x11u, s->altmodeAckPort, 0u}; // ALTMODE_PAN_ACK
                 if (qcom_glink_send(&s->link, channel, req, sizeof(req)) == QcomGlinkOk) {
-                    s->altmodeNeedAck = false;
+                    --s->altmodeNeedAck;
                     s->altmodeLastTxSubcmd = 0x11u;
                     ++s->altmodeAckTxCount;
                 }
             }
-            if (s->dpUorEnabled && !s->altmodeNeedEnable && !s->ucsiTxLen &&
+            if (s->dpUorEnabled && portReady() && !s->altmodeNeedEnable && !s->ucsiTxLen &&
                 qcom_ucsi_connection && qcom_ucsi_request_data_host) {
                 uint32_t gen = 0, st = 0;
                 const bool haveConn = qcom_ucsi_connection(&gen, &st);
@@ -1817,7 +1942,8 @@ int run(Session *s) {
                         s->dpUorRetries = 0;
                         clock_interval_to_deadline(1500, kMillisecondScale, &s->dpUorDeadline);
                     } else if (now >= s->dpUorDeadline) {
-                        if (&opd2404_usb_device_enumerated && opd2404_usb_device_enumerated()) {
+                        if ((&opd2404_usb_device_enumerated && opd2404_usb_device_enumerated()) ||
+                            (qcom_ucsi_data_host && qcom_ucsi_data_host() == -95)) {
                             s->dpUorSentGen = gen;
                             s->dpUorArmed = false;
                         } else {
@@ -2080,7 +2206,7 @@ extern "C" int opd2404_adsp_audio_send(const void *data, uint32_t length) {
     if (!glinkLock || !data || !length) return -1;
     IOLockLock(glinkLock);
     int rc = -2;
-    if (activeSession && activeAudioChannel && activeAudioChannel->up) {
+    if (!glinkPaused && activeSession && activeAudioChannel && activeAudioChannel->up) {
         rc = qcom_glink_send(&activeSession->link, activeAudioChannel, data, length) == QcomGlinkOk ? 0 : -3;
     }
     IOLockUnlock(glinkLock);
@@ -2106,7 +2232,7 @@ extern "C" int opd2404_adsp_qrtr_send(const void *data, uint32_t length) {
     if (!glinkLock || !data || !length) return -10;
     IOLockLock(glinkLock);
     int rc = -2;
-    if (activeSession && activeQrtrChannel && activeQrtrChannel->up) {
+    if (!glinkPaused && activeSession && activeQrtrChannel && activeQrtrChannel->up) {
         rc = qcom_glink_send(&activeSession->link, activeQrtrChannel, data, length);
     }
     IOLockUnlock(glinkLock);
@@ -2132,7 +2258,7 @@ extern "C" int opd2404_adsp_fastrpc_send(const void *data, uint32_t length) {
     if (!glinkLock || !data || !length) return -10;
     IOLockLock(glinkLock);
     int rc = -2;
-    if (activeSession && activeFastrpcChannel && activeFastrpcChannel->up) {
+    if (!glinkPaused && activeSession && activeFastrpcChannel && activeFastrpcChannel->up) {
         rc = qcom_glink_send(&activeSession->link, activeFastrpcChannel, data, length);
     }
     IOLockUnlock(glinkLock);
@@ -2171,7 +2297,7 @@ extern "C" int opd2404_pmic_glink_set_hboost(uint8_t reg_vout) {
     __atomic_store_n(&hboostRc, -110, __ATOMIC_RELEASE);
     IOLockLock(glinkLock);
     int rc = -2;
-    if (activeSession && activePmicChannel && activePmicChannel->up) {
+    if (!glinkPaused && activeSession && activePmicChannel && activePmicChannel->up) {
         rc = qcom_glink_send(&activeSession->link, activePmicChannel, &req, 13u) == QcomGlinkOk ? 0 : -3;
     }
     IOLockUnlock(glinkLock);
@@ -2348,11 +2474,11 @@ extern "C" bool opd2404_smem_sleep_item(volatile uint8_t *base, uint16_t host, u
 }
 
 extern "C" bool opd2404_glink_system_sleep(bool sleep) {
-    if (!glinkLock) return false;
+    if (!glinkLock) return !sleep;
     IOLockLock(glinkLock);
     if (!sleep) {
         glinkPaused = false;
-        if (activeSession) {
+        if (activeSession && activeSession->prepareSleep) {
             activeSession->prepareSleep = false;
             activeSession->sleepSafe = false;
             activeSession->heat.reset();
@@ -2364,6 +2490,7 @@ extern "C" bool opd2404_glink_system_sleep(bool sleep) {
     }
     Session *s = activeSession;
     if (!s) { IOLockUnlock(glinkLock); return false; }
+    if (glinkPaused) { IOLockUnlock(glinkLock); return true; }
     if (s->chg.otgRequested || s->chg.otgConfirmed || s->vbusBoostApplied == 1) {
         IOLockUnlock(glinkLock);
         return false;
@@ -2374,15 +2501,15 @@ extern "C" bool opd2404_glink_system_sleep(bool sleep) {
     else (void)opd2404_svooc_update(nullptr,nullptr);
     s->changed = true;
     // Allow the GLINK worker to drain its own commands and confirm the bus.
-    for (unsigned i = 0; i < 300 && activeSession == s && !s->sleepSafe; ++i) {
+    for (unsigned i = 0; i < 300 && activeSession == s && !glinkPaused; ++i) {
         IOLockUnlock(glinkLock);
         IOSleep(10);
         IOLockLock(glinkLock);
     }
-    glinkPaused = activeSession == s && s->sleepSafe;
-    const bool ok = glinkPaused;
+    const bool ok = activeSession == s && glinkPaused && s->sleepSafe;
     if (!ok && activeSession == s) {
         s->prepareSleep = false;
+        s->sleepSafe = false;
         s->changed = true;
     }
     IOLockUnlock(glinkLock);

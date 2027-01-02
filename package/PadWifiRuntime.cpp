@@ -18,6 +18,7 @@
 #include "nw_control_endpoint.h"
 #include "WifiFirmware.h"
 #include "PadWifiSleep.h"
+#include "PadWifiWow.h"
 #include "PadWifiAwdlBridge.h"
 
 extern "C" uint8_t *native_ufs_extra_va;
@@ -39,11 +40,24 @@ extern "C" void opd2404_wifi_net_service(void);
 extern "C" bool opd2404_wifi_wake_cancelled(void);
 extern "C" void opd2404_wifi_net_set_online(bool) __attribute__((weak_import));
 extern "C" void opd2404_wifi_net_will_sleep(void) __attribute__((weak_import));
+extern "C" void opd2404_sleep_trace_record(uint16_t, uint32_t, uint32_t, uint32_t, bool) __attribute__((weak_import));
 extern "C" void opd2404_wifi_net_did_wake(bool, bool) __attribute__((weak_import));
 extern "C" int opd2404_wifi_net_wake_reconnect_step(void) __attribute__((weak_import));
 extern "C" bool opd2404_wifi_net_try_fast_reconnect(void) __attribute__((weak_import));
 extern "C" bool opd2404_wifi_suspend_pci(void) __attribute__((weak_import));
+extern "C" bool opd2404_wifi_pcie_mmio_active(void) __attribute__((weak_import));
 extern "C" bool opd2404_wifi_retrain_pci(void) __attribute__((weak_import));
+extern "C" bool opd2404_wifi_wow_probe_pcie(struct opd2404_wifi_wow_pcie_probe *) __attribute__((weak_import));
+extern "C" bool opd2404_wifi_keeplink_suspend_hw(bool, bool, struct opd2404_wifi_keeplink_pci_state *) __attribute__((weak_import));
+extern "C" bool opd2404_wifi_keeplink_resume_hw(const struct opd2404_wifi_keeplink_pci_state *) __attribute__((weak_import));
+extern "C" bool opd2404_wifi_keeplink_ensure_d0_hw(const struct opd2404_wifi_keeplink_pci_state *) __attribute__((weak_import));
+extern "C" bool opd2404_wifi_wow_gpio96_is_high(void) __attribute__((weak_import));
+extern "C" int opd2404_wifi_wow_fw_probe(struct opd2404_wifi_wow_fw_caps *) __attribute__((weak_import));
+extern "C" int opd2404_wifi_wow_suspend(uint32_t, const uint8_t *) __attribute__((weak_import));
+extern "C" int opd2404_wifi_wow_resume(uint32_t) __attribute__((weak_import));
+extern "C" void opd2404_wifi_wow_isolate_ep(void) __attribute__((weak_import));
+extern "C" void opd2404_sleep_request_wifi_wake(void);
+extern "C" __attribute__((weak)) bool opd2404_sleep_cx_will_collapse(void) { return false; }
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 
@@ -61,6 +75,7 @@ volatile uint32_t *gMsiDbi;
 volatile uint32_t *bootRegs;
 unsigned bhiOffset;
 volatile uint32_t gMsiCount, gMsiBits;
+volatile uint32_t gMsiMasked, gMsiInFlight;
 bool gMsiLineAttached;
 int gMsiAttachRc = -1;
 uint32_t gMsiResumeCount = 0;
@@ -104,6 +119,18 @@ int powerSaveState = -1, powerSaveResult, powerSaveRequest = -1;
 unsigned powerSaveLost, firmwareRestarts;
 unsigned sleepCycles, suspendFailures, wakeRecoveries, wakeAuthOk, wakeDhcpOk, fwFaultRecoveries;
 unsigned reconnectTimeouts;
+// Plan 2 (WoW / Keep-Link) opt-in mode, Probe 1 snapshot & live M3/D3hot self-test.
+// gWowFwCaps / gWowPcieProbe / gWowStats are protected by leaseLock (short copy only).
+volatile int32_t gWowMode = kOpdWifiWowModePowerDown;
+opd2404_wifi_wow_fw_caps gWowFwCaps{};
+opd2404_wifi_wow_pcie_probe gWowPcieProbe{};
+opd2404_wifi_wow_stats gWowStats{};
+volatile uint64_t gWowSelftestReq = 0; // (gen << 32) | uint32_t(mode)
+volatile uint32_t gWowSelftestSeq = 0;
+volatile uint64_t gWowSelftestResult = 0; // (gen << 32) | uint32_t(rc)
+volatile uint32_t gWowWakeArmed = 0;
+volatile uint32_t gWowWakeTriggered = 0;
+uint8_t gObservedIpv4[4]{};
 // Allow all four scan slots (22 s), three joins (30 s), worker polling
 // and a final lease observation. Never extend this on a busy poll.
 constexpr uint64_t kReconnectWindowMs = 4 * 22000ULL + 3 * 30000ULL + 30000ULL;
@@ -203,8 +230,10 @@ unsigned waitForRadio(unsigned maxMs) {
 }
 
 void msiIrq(void *) {
-    if (!gMsiDbi) {
+    __atomic_add_fetch(&gMsiInFlight, 1u, __ATOMIC_ACQ_REL);
+    if (__atomic_load_n(&gMsiMasked, __ATOMIC_ACQUIRE) || !gMsiDbi) {
         if (armcpu_spi_mask) armcpu_spi_mask(32u + kMsiSpi, true);
+        __atomic_sub_fetch(&gMsiInFlight, 1u, __ATOMIC_ACQ_REL);
         return;
     }
     const uint32_t status = gMsiDbi[kMsiStatus0 / 4];
@@ -213,6 +242,7 @@ void msiIrq(void *) {
         if (armcpu_spi_mask) armcpu_spi_mask(32u + kMsiSpi, true);
         __atomic_store_n(&gMsiState, kMsiStormMuted, __ATOMIC_RELEASE);
         sheng_wifi_wake();
+        __atomic_sub_fetch(&gMsiInFlight, 1u, __ATOMIC_ACQ_REL);
         return;
     }
     if (status) {
@@ -230,13 +260,80 @@ void msiIrq(void *) {
         if (armcpu_spi_mask) armcpu_spi_mask(32u + kMsiSpi, true);
         __atomic_store_n(&gMsiState, kMsiStormMuted, __ATOMIC_RELEASE);
     }
+    if (status && __atomic_exchange_n(&gWowWakeArmed, 0u, __ATOMIC_ACQ_REL)) {
+        __atomic_store_n(&gMsiMasked, 1u, __ATOMIC_RELEASE);
+        if (armcpu_spi_mask) armcpu_spi_mask(32u + kMsiSpi, true);
+        gMsiDbi[kMsiEnable0 / 4] = 0u;
+        gMsiDbi[kMsiMask0 / 4] = 0xffffffffu;
+        __asm__ volatile("dsb sy" ::: "memory");
+        __atomic_store_n(&gWowWakeTriggered, 1u, __ATOMIC_RELEASE);
+        thread_wakeup(event_t(&gSleepRequest));
+        __atomic_sub_fetch(&gMsiInFlight, 1u, __ATOMIC_ACQ_REL);
+        return;
+    }
     sheng_wifi_wake();
+    __atomic_sub_fetch(&gMsiInFlight, 1u, __ATOMIC_ACQ_REL);
+}
+
+bool msiArmForWowWake() {
+    if (!gMsiDbi || !gMsiLineAttached || __atomic_load_n(&gMsiState, __ATOMIC_ACQUIRE) == kMsiStormMuted) return false;
+    if (&opd2404_wifi_pcie_mmio_active && !opd2404_wifi_pcie_mmio_active()) return false;
+    // Clear any stale MSI status bits generated during M0 -> M3 before arming wake.
+    const uint32_t stale = gMsiDbi[kMsiStatus0 / 4];
+    if (stale == 0xffffffffu) return false;
+    if (stale) {
+        gMsiDbi[kMsiStatus0 / 4] = stale;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    __atomic_store_n(&gWowWakeTriggered, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWowWakeArmed, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiMasked, 0u, __ATOMIC_RELEASE);
+    gMsiDbi[kMsiMask0 / 4] = 0u;
+    gMsiDbi[kMsiEnable0 / 4] = 0xffffffffu;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (armcpu_spi_mask) (void)armcpu_spi_mask(32u + kMsiSpi, false);
+    return true;
+}
+
+bool msiMaskAndDrainDbi(bool clearWowArmed) {
+    // Fence new IRQs and drain any in-flight handler BEFORE touching DBI.
+    __atomic_store_n(&gMsiMasked, 1u, __ATOMIC_RELEASE);
+    if (clearWowArmed) __atomic_store_n(&gWowWakeArmed, 0u, __ATOMIC_RELEASE);
+    if (gMsiLineAttached && armcpu_spi_mask) {
+        (void)armcpu_spi_mask(32u + kMsiSpi, true);
+    }
+    for (unsigned i = 0; i < 50u && __atomic_load_n(&gMsiInFlight, __ATOMIC_ACQUIRE) != 0u; ++i) {
+        IODelay(100);
+    }
+    if (__atomic_load_n(&gMsiInFlight, __ATOMIC_ACQUIRE) != 0u) {
+        return false;
+    }
+    if (gMsiDbi && (!&opd2404_wifi_pcie_mmio_active || opd2404_wifi_pcie_mmio_active())) {
+        gMsiDbi[kMsiEnable0 / 4] = 0u;
+        gMsiDbi[kMsiMask0 / 4] = 0xffffffffu;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    return true;
+}
+
+void msiRestoreAfterDrainTimeout() {
+    if (__atomic_load_n(&gMsiState, __ATOMIC_ACQUIRE) == kMsiStormMuted) return;
+    __atomic_store_n(&gMsiMasked, 0u, __ATOMIC_RELEASE);
+    if (gMsiLineAttached && armcpu_spi_mask) {
+        (void)armcpu_spi_mask(32u + kMsiSpi, false);
+    }
+}
+
+bool msiDisarmWowWake() {
+    return msiMaskAndDrainDbi(true);
 }
 
 void msiProgramAndAttach() {
     uint32_t enableMsi = 1u;
     PE_parse_boot_argn("wifi-msi", &enableMsi, sizeof(enableMsi));
     if (!enableMsi || !gMsiDbi || __atomic_load_n(&gMsiState, __ATOMIC_ACQUIRE) == kMsiStormMuted) return;
+    if (&opd2404_wifi_pcie_mmio_active && !opd2404_wifi_pcie_mmio_active()) return;
+    __atomic_store_n(&gMsiMasked, 0u, __ATOMIC_RELEASE);
     gMsiDbi[kMsiAddrLo / 4] = static_cast<uint32_t>(gArena.iova);
     gMsiDbi[kMsiAddrHi / 4] = static_cast<uint32_t>(gArena.iova >> 32);
     gMsiDbi[kMsiMask0 / 4] = 0u;
@@ -254,18 +351,16 @@ void msiProgramAndAttach() {
     }
 }
 
-void msiSuspendAndMask() {
-    if (gMsiDbi) {
-        gMsiDbi[kMsiEnable0 / 4] = 0u;
-        gMsiDbi[kMsiMask0 / 4] = 0xffffffffu;
-        __asm__ volatile("dsb sy" ::: "memory");
-    }
-    if (gMsiLineAttached && armcpu_spi_mask) {
-        (void)armcpu_spi_mask(32u + kMsiSpi, true);
+bool msiSuspendAndMask() {
+    if (!msiMaskAndDrainDbi(true)) {
+        return false;
     }
     uint32_t attached = kMsiAttached;
     __atomic_compare_exchange_n(&gMsiState, &attached, kMsiIdle, false,
                                 __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    // Restore compat IRQ polling so subsequent nw_wifi_stop() completions do not stall.
+    nw_wifi_irq_mode(0);
+    return true;
 }
 
 void maybeActivateMsiMode() {
@@ -302,6 +397,7 @@ extern "C" void opd2404_wifi_link_transition(bool up, uint32_t operation) {
         lease = {};
         lease.up = up;
         lease.operation = operation;
+        if (!up) memset(gObservedIpv4, 0, sizeof(gObservedIpv4));
     }
     IOSimpleLockUnlockEnableInterrupt(leaseLock, irq);
 }
@@ -309,7 +405,35 @@ extern "C" void opd2404_wifi_ipv4_observed(uint32_t operation, bool configured) 
     if (!leaseLock) return;
     auto irq = IOSimpleLockLockDisableInterrupt(leaseLock);
     if (lease.up && operation == lease.operation) lease.ipv4 = configured;
+    if (!configured && (!lease.up || !lease.acknowledged)) memset(gObservedIpv4, 0, sizeof(gObservedIpv4));
     IOSimpleLockUnlockEnableInterrupt(leaseLock, irq);
+}
+extern "C" void opd2404_wifi_ipv4_addr_observed(const uint8_t *addr) {
+    if (!leaseLock || !addr) return;
+    auto irq = IOSimpleLockLockDisableInterrupt(leaseLock);
+    memcpy(gObservedIpv4, addr, sizeof(gObservedIpv4));
+    IOSimpleLockUnlockEnableInterrupt(leaseLock, irq);
+}
+extern "C" bool opd2404_wifi_wow_wake_armed(void) {
+    return __atomic_load_n(&gWowWakeArmed, __ATOMIC_ACQUIRE) != 0u;
+}
+extern "C" uint32_t opd2404_wifi_wow_wake_intid(void) {
+    return 32u + kMsiSpi;
+}
+extern "C" bool opd2404_wifi_wow_check_and_clear_msi(void) {
+    if (!gMsiDbi || !__atomic_load_n(&gWowWakeArmed, __ATOMIC_ACQUIRE)) return false;
+    if (&opd2404_wifi_pcie_mmio_active && !opd2404_wifi_pcie_mmio_active()) return false;
+    const uint32_t status = gMsiDbi[kMsiStatus0 / 4];
+    if (!status || status == 0xffffffffu) return false;
+    __atomic_store_n(&gMsiMasked, 1u, __ATOMIC_RELEASE);
+    gMsiDbi[kMsiStatus0 / 4] = status;
+    gMsiDbi[kMsiEnable0 / 4] = 0u;
+    gMsiDbi[kMsiMask0 / 4] = 0xffffffffu;
+    __asm__ volatile("dsb sy" ::: "memory");
+    __atomic_store_n(&gWowWakeArmed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWowWakeTriggered, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&gMsiBits, status, __ATOMIC_RELAXED);
+    return true;
 }
 static LeaseProgress leaseSnapshot() {
     auto irq = IOSimpleLockLockDisableInterrupt(leaseLock);
@@ -326,6 +450,19 @@ static bool leaseStalled(const LeaseProgress &l, uint64_t now) {
 extern "C" bool opd2404_wifi_dhcp_stalled(uint32_t operation) {
     const auto current = leaseSnapshot();
     return operation == current.operation && leaseStalled(current, pNow());
+}
+extern "C" bool opd2404_wifi_wow_wake_triggered(void) {
+    return __atomic_load_n(&gWowWakeTriggered, __ATOMIC_ACQUIRE) != 0u;
+}
+extern "C" void opd2404_wifi_wow_note_gpio96_wake(void) {
+    // IRQ-safe / frozen-context safe: disarm further WoW checks for this sleep
+    // generation and latch a single-consume wake flag for the Wi-Fi worker.
+    __atomic_store_n(&gWowWakeArmed, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWowWakeTriggered, 1u, __ATOMIC_RELEASE);
+}
+extern "C" void opd2404_wifi_wow_kick_worker(void) {
+    // Call only from schedulable context (e.g. kIOMessageSystemWillPowerOn).
+    thread_wakeup(event_t(&gSleepRequest));
 }
 extern "C" void opd2404_wifi_dhcp(bool out, unsigned type, bool hasAddress, uint32_t xid) {
     if (!leaseLock) return;
@@ -413,6 +550,51 @@ extern "C" int opd2404_wifi_ps_set(int on) {
     sheng_wifi_wake();
     return 0;
 }
+extern "C" int opd2404_wifi_wow_mode_get(void) {
+    return __atomic_load_n(&gWowMode, __ATOMIC_ACQUIRE);
+}
+extern "C" int opd2404_wifi_wow_mode_set(int mode) {
+    if (mode < kOpdWifiWowModePowerDown || mode > kOpdWifiWowModeMax) return EINVAL;
+    __atomic_store_n(&gWowMode, mode, __ATOMIC_RELEASE);
+    return 0;
+}
+extern "C" int opd2404_wifi_wow_selftest_trigger(int mode) {
+    if (mode < kOpdWifiWowModeKeepLink || mode > kOpdWifiWowModeMax) return EINVAL;
+    if (__atomic_load_n(&runtimeStage, __ATOMIC_ACQUIRE) < 4) return ENODEV;
+    uint32_t myGen = __atomic_add_fetch(&gWowSelftestSeq, 1u, __ATOMIC_ACQ_REL);
+    if (!myGen) myGen = __atomic_add_fetch(&gWowSelftestSeq, 1u, __ATOMIC_ACQ_REL);
+    const uint64_t req = (static_cast<uint64_t>(myGen) << 32) | static_cast<uint32_t>(mode);
+    uint64_t expected = 0;
+    if (!__atomic_compare_exchange_n(&gWowSelftestReq, &expected, req, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return EBUSY;
+    }
+    sheng_wifi_wake();
+    for (unsigned waited = 0; waited < 12000; waited += 10) {
+        const uint64_t packed = __atomic_load_n(&gWowSelftestResult, __ATOMIC_ACQUIRE);
+        if (static_cast<uint32_t>(packed >> 32) == myGen) {
+            return static_cast<int32_t>(packed & 0xffffffffu);
+        }
+        IOSleep(10);
+    }
+    return ETIMEDOUT;
+}
+extern "C" unsigned opd2404_wifi_wow_probe_report(char *text, size_t room) {
+    if (!text || !room) return 0;
+    opd2404_wifi_wow_fw_caps fw{};
+    opd2404_wifi_wow_pcie_probe pcie{};
+    opd2404_wifi_wow_stats st{};
+    if (leaseLock) {
+        auto irq = IOSimpleLockLockDisableInterrupt(leaseLock);
+        fw = gWowFwCaps;
+        pcie = gWowPcieProbe;
+        st = gWowStats;
+        memcpy(st.ipv4, gObservedIpv4, sizeof(st.ipv4));
+        IOSimpleLockUnlockEnableInterrupt(leaseLock, irq);
+    }
+    st.mode = __atomic_load_n(&gWowMode, __ATOMIC_ACQUIRE);
+    return opd2404_wifi_wow_format_report(text, room, &fw, &pcie, &st);
+}
 // The power thread owns the radio before the driver can publish its endpoint.
 // Pair the two sequentially consistent checks so sleep cannot miss that handoff.
 extern "C" bool opd2404_wifi_begin_power(void) {
@@ -436,7 +618,7 @@ extern "C" int opd2404_wifi_system_will_sleep(void) {
     if (!__atomic_load_n(&gWorkerActive, __ATOMIC_SEQ_CST)) return 0;
     thread_wakeup(event_t(&gSleepRequest));
     sheng_wifi_wake();
-    for (unsigned waited = 0; waited < 5000; waited += 5) {
+    for (unsigned waited = 0; waited < 15000; waited += 5) {
         const uint32_t worker = __atomic_load_n(&gWorkerActive, __ATOMIC_SEQ_CST);
         if (worker != 1u) return worker == 0u ? 0 : 1;
         const uint32_t ack = __atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE);
@@ -636,7 +818,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
         return netAttached;
     };
 
-    uint64_t controlSession = 0, nextControlCheck = 0;
+    uint64_t controlSession = 0, nextControlCheck = 0, nextControlKick = 0;
     auto controlReady = [&]() -> uint64_t {
         nw_control_stats stats{};
         nw_wifi_control_stats_get(&stats);
@@ -664,6 +846,36 @@ extern "C" void opd2404_wifi_start(bool trained) {
     };
     int powerSave = 1;
     PE_parse_boot_argn("opd2404-wifi-ps", &powerSave, sizeof(powerSave));
+    int bootWowMode = kOpdWifiWowModePowerDown;
+    if (PE_parse_boot_argn("opd2404-wifi-wow", &bootWowMode, sizeof(bootWowMode)) &&
+        bootWowMode >= kOpdWifiWowModePowerDown && bootWowMode <= kOpdWifiWowModeMax) {
+        __atomic_store_n(&gWowMode, bootWowMode, __ATOMIC_RELEASE);
+    }
+    opd2404_wifi_wow_fw_caps liveWowFw{};
+    opd2404_wifi_wow_pcie_probe liveWowPcie{};
+    opd2404_wifi_wow_stats liveWowStats{};
+    auto publishWowSnapshot = [&]() {
+        liveWowStats.mode = __atomic_load_n(&gWowMode, __ATOMIC_ACQUIRE);
+        if (leaseLock) {
+            auto irq = IOSimpleLockLockDisableInterrupt(leaseLock);
+            memcpy(liveWowStats.ipv4, gObservedIpv4, sizeof(liveWowStats.ipv4));
+            gWowFwCaps = liveWowFw;
+            gWowPcieProbe = liveWowPcie;
+            gWowStats = liveWowStats;
+            IOSimpleLockUnlockEnableInterrupt(leaseLock, irq);
+        }
+    };
+    auto captureWowProbe1 = [&]() {
+        if (opd2404_wifi_wow_fw_probe) (void)opd2404_wifi_wow_fw_probe(&liveWowFw);
+        if (opd2404_wifi_wow_probe_pcie) (void)opd2404_wifi_wow_probe_pcie(&liveWowPcie);
+        publishWowSnapshot();
+        IOLog("OPD2404 WiFi WoW Probe1: fw_valid=%d wmi_wow=%d hw_susp=%d mhi=%u/%u svc0=%016llx pcie_valid=%d ep_pm=@%x ep_l1ss=@%x rp_l1ss=@%x g96=%08x/%08x\n",
+              liveWowFw.valid ? 1 : 0, liveWowFw.wmi_wow_supported ? 1 : 0,
+              liveWowFw.hw_supports_suspend ? 1 : 0, liveWowFw.mhi_state, liveWowFw.mhi_ee,
+              (unsigned long long)liveWowFw.svc_map[0], liveWowPcie.valid ? 1 : 0,
+              liveWowPcie.ep.pm_cap_off, liveWowPcie.ep.l1ss_ext_off, liveWowPcie.rp.l1ss_ext_off,
+              liveWowPcie.gpio96_cfg, liveWowPcie.gpio96_io);
+    };
     unsigned restartsSeen = 0;
     uint64_t restartSince = 0;
     bool resetAwdl = false;
@@ -781,12 +993,14 @@ extern "C" void opd2404_wifi_start(bool trained) {
                         // launchd may still be restarting the old process.
                         // Publish only after the new session has attached.
                         nextControlCheck = 0;
+                        nextControlKick = 0;
                     } else if (!netAttached) {
                         (void)tryAttachNetwork();
                     } else {
                         adoptNetwork();
                     }
                     ready = true;
+                    captureWowProbe1();
                     IOLog("OPD2404 ath12k: %s on attempt %u (%llu ms) mac=%02x:%02x:%02x:%02x:%02x:%02x net=%d\n",
                           isResume ? "resumed" : "published", attempt,
                           (unsigned long long)(pNow() - bootStartMs),
@@ -876,6 +1090,10 @@ extern "C" void opd2404_wifi_start(bool trained) {
 
     bool faultPending = false;
     uint64_t nextFaultAttempt = 0;
+    bool keptLinkActive = false;
+    bool suspendVetoed = false;
+    opd2404_wifi_keeplink_pci_state keptLinkPciSaved{};
+    opd2404_wifi_wow_mode_cfg keptLinkCfg{};
     auto armWakeTracking = [&]() {
         if (faultPending) {
             __atomic_add_fetch(&fwFaultRecoveries, 1u, __ATOMIC_RELAXED);
@@ -894,43 +1112,317 @@ extern "C" void opd2404_wifi_start(bool trained) {
         if (!postWakeDeadlineMs) postWakeDeadlineMs = now + kReconnectWindowMs;
     };
 
+    // Shared cold teardown: preserves AWDL quiesce -> MSI mask/drain -> nw_wifi_stop ordering.
+    // Returns false without touching clocks if MSI drain times out and allowDrainVeto is true.
+    // On forced teardown (!allowDrainVeto), still refuses to collapse PCIe0 clocks while an MSI
+    // handler is actively reading gMsiDbi, deferring suspendPci() via teardownPending instead.
+    auto coldTeardownRadio = [&](bool gracefulAwdl, bool resetWakeWindow, bool allowDrainVeto) -> bool {
+        bool msiDrained = true;
+        if (published) {
+            if (gracefulAwdl) opd2404_wifi_awdl_sleep_quiesce(true);
+            else opd2404_wifi_awdl_sleep_quiesce(false);
+            msiDrained = msiSuspendAndMask();
+            if (!msiDrained) {
+                if (allowDrainVeto) {
+                    msiRestoreAfterDrainTimeout();
+                    opd2404_wifi_awdl_wake();
+                    __atomic_add_fetch(&suspendFailures, 1u, __ATOMIC_RELAXED);
+                    return false;
+                }
+                IOLog("OPD2404 ath12k: MSI handler still in flight during forced teardown; deferring PCIe power-down\n");
+            }
+        }
+        setStage(2);
+        if (resetWakeWindow) {
+            postWakeReconnectAt = postWakeDeadlineMs = linkedSince = 0;
+            resetWindow = true;
+        }
+        if (opd2404_wifi_net_will_sleep) opd2404_wifi_net_will_sleep();
+        pciReady = false;
+        if (published) {
+            nw_wifi_stop();
+            controlKickClient();
+            published = false;
+        }
+        if (!msiDrained) {
+            teardownPending = true;
+            __atomic_add_fetch(&suspendFailures, 1u, __ATOMIC_RELAXED);
+            return false;
+        }
+        return suspendPci();
+    };
+
+    auto msiWowReady = [&]() -> bool {
+        return gMsiDbi != nullptr && gMsiLineAttached &&
+               __atomic_load_n(&gMsiState, __ATOMIC_ACQUIRE) != kMsiStormMuted &&
+               (!&opd2404_wifi_pcie_mmio_active || opd2404_wifi_pcie_mmio_active());
+    };
+
+    // Safe cold fallback after any Keep-Link attempt (production suspend/resume or
+    // live selftest): before nw_wifi_stop() can touch EP BAR0, explicitly confirm EP
+    // is back in D0 + L0 (even when saved.valid == false). If D0 cannot be confirmed,
+    // isolate the EP so nw_wifi_stop() does software-only teardown with zero BAR0 MMIO.
+    auto coldTeardownAfterKeepLink = [&](const opd2404_wifi_keeplink_pci_state &saved,
+                                         bool resetWakeWindow) -> bool {
+        const bool needEnsure = saved.d3hot_written || saved.entered_d3hot ||
+                                saved.aspm_l1_written || saved.enabled_aspm_l1 ||
+                                !gMsiDbi || !pcieLinkInL0();
+        if (needEnsure) {
+            const bool d0Ok = (opd2404_wifi_keeplink_ensure_d0_hw != nullptr) &&
+                              opd2404_wifi_keeplink_ensure_d0_hw(&saved);
+            if (!d0Ok) {
+                IOLog("OPD2404 ath12k: EP not confirmed in D0+L0 after keep-link failure; isolating EP before software teardown\n");
+                if (opd2404_wifi_wow_isolate_ep) opd2404_wifi_wow_isolate_ep();
+            }
+        }
+        return coldTeardownRadio(false, resetWakeWindow, false);
+    };
+
+    // Shared Keep-Link suspend/resume for both production sleep and live selftest so
+    // AWDL, MSI, D3hot and MHI rollback remain strictly symmetric across both paths.
+    // restoreOnRollback=false skips re-enabling SPI 141 / AWDL when production sleep
+    // is about to fall straight into coldTeardownAfterKeepLink.
+    enum KeepLinkSuspendOutcome {
+        kKlSuspendOk = 0,
+        kKlSuspendDrainTimeout = 1,
+        kKlSuspendRolledBack = 2,
+        kKlSuspendNeedCold = 3,
+    };
+    auto tryKeepLinkSuspend = [&](const opd2404_wifi_wow_mode_cfg &cfg, bool armWake,
+                                  bool restoreOnRollback,
+                                  opd2404_wifi_keeplink_pci_state &saved) -> KeepLinkSuspendOutcome {
+        const uint64_t t0 = pNow();
+        ++liveWowStats.kl_attempts;
+        memset(&saved, 0, sizeof(saved));
+        // Verify MSI wake capability BEFORE writing M3 / D3hot so an unusable MSI
+        // line never strands the endpoint in D3hot.
+        if (armWake && !msiWowReady()) {
+            ++liveWowStats.kl_pci_errors;
+            ++liveWowStats.kl_fallbacks;
+            return kKlSuspendRolledBack;
+        }
+        uint8_t ipSnap[4]{};
+        if (leaseLock) {
+            auto irq = IOSimpleLockLockDisableInterrupt(leaseLock);
+            memcpy(ipSnap, gObservedIpv4, sizeof(ipSnap));
+            IOSimpleLockUnlockEnableInterrupt(leaseLock, irq);
+        }
+        opd2404_wifi_awdl_sleep_quiesce(true);
+        if (!msiSuspendAndMask()) {
+            msiRestoreAfterDrainTimeout();
+            opd2404_wifi_awdl_wake();
+            __atomic_add_fetch(&suspendFailures, 1u, __ATOMIC_RELAXED);
+            return kKlSuspendDrainTimeout;
+        }
+        const int m3Rc = opd2404_wifi_wow_suspend(cfg.wmi_flags, ipSnap);
+        liveWowStats.last_m3_rc = m3Rc;
+        if (m3Rc != 0) {
+            ++liveWowStats.kl_m3_errors;
+            ++liveWowStats.kl_fallbacks;
+            if (!restoreOnRollback) return kKlSuspendNeedCold;
+            msiProgramAndAttach();
+            gMsiResumeCount = __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE);
+            opd2404_wifi_awdl_wake();
+            return kKlSuspendRolledBack;
+        }
+        const bool pciOk = opd2404_wifi_keeplink_suspend_hw(cfg.enter_d3hot, cfg.enable_aspm_l1, &saved);
+        if (!pciOk) {
+            ++liveWowStats.kl_pci_errors;
+            ++liveWowStats.kl_fallbacks;
+            // Only attempt direct MHI resume when caller wants live rollback and PCIe
+            // never wrote D3hot/ASPM state; indeterminate D3hot goes straight to safe D0/cold recovery.
+            if (restoreOnRollback && !saved.d3hot_written && !saved.aspm_l1_written) {
+                const int recRc = opd2404_wifi_wow_resume(cfg.wmi_flags);
+                liveWowStats.last_m0_rc = recRc;
+                if (recRc == 0) {
+                    msiProgramAndAttach();
+                    gMsiResumeCount = __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE);
+                    opd2404_wifi_awdl_wake();
+                    return kKlSuspendRolledBack;
+                }
+            }
+            return kKlSuspendNeedCold;
+        }
+        if (armWake && !msiArmForWowWake()) {
+            ++liveWowStats.kl_pci_errors;
+            ++liveWowStats.kl_fallbacks;
+            if (restoreOnRollback) {
+                const bool pciRec = opd2404_wifi_keeplink_resume_hw(&saved);
+                const int m0Rec = pciRec ? opd2404_wifi_wow_resume(cfg.wmi_flags) : -ENODEV;
+                liveWowStats.last_m0_rc = m0Rec;
+                if (pciRec && m0Rec == 0) {
+                    msiProgramAndAttach();
+                    gMsiResumeCount = __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE);
+                    opd2404_wifi_awdl_wake();
+                    return kKlSuspendRolledBack;
+                }
+            }
+            return kKlSuspendNeedCold;
+        }
+        liveWowStats.kl_last_suspend_ms = static_cast<uint32_t>(pNow() - t0);
+        return kKlSuspendOk;
+    };
+
+    auto tryKeepLinkResume = [&](const opd2404_wifi_wow_mode_cfg &cfg, bool disarmWake,
+                                 const opd2404_wifi_keeplink_pci_state &saved) -> bool {
+        const bool disarmed = !disarmWake || msiDisarmWowWake();
+        __atomic_store_n(&gWowWakeTriggered, 0u, __ATOMIC_RELEASE);
+        const uint64_t t1 = pNow();
+        const bool pciResumed = disarmed && opd2404_wifi_keeplink_resume_hw(&saved);
+        const int m0Rc = pciResumed ? opd2404_wifi_wow_resume(cfg.wmi_flags) : -ENODEV;
+        liveWowStats.last_m0_rc = m0Rc;
+        if (pciResumed && m0Rc == 0) {
+            ++liveWowStats.kl_ok;
+            liveWowStats.kl_last_resume_ms = static_cast<uint32_t>(pNow() - t1);
+            msiProgramAndAttach();
+            gMsiResumeCount = __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE);
+            opd2404_wifi_awdl_wake();
+            return true;
+        }
+        ++liveWowStats.kl_resume_errors;
+        ++liveWowStats.kl_fallbacks;
+        return false;
+    };
+
     for (;;) {
         const uint32_t request = __atomic_load_n(&gSleepRequest, __ATOMIC_ACQUIRE);
         if (request & 1u) {
             const uint32_t activeGen = request >> 1;
             wakeCycleActive = false;
-            IOLog("OPD2404 ath12k: suspending wireless stack and PCIe0 for system sleep (gen=%u)\n", activeGen);
-            setStage(2);
-            postWakeReconnectAt = postWakeDeadlineMs = linkedSince = 0;
-            resetWindow = true;
-            if (opd2404_wifi_net_will_sleep) opd2404_wifi_net_will_sleep();
-            pciReady = false;
-            if (published) {
-                if (restartSince) opd2404_wifi_awdl_sleep_quiesce(false);
-                else opd2404_wifi_awdl_sleep_quiesce(true);
-                msiSuspendAndMask();
-                nw_wifi_stop();
-                controlKickClient();
-                published = false;
-            }
-            const bool suspendOk = suspendPci();
-            if (!suspendOk) {
-                IOLog("OPD2404 ath12k: PCIe0 suspend sequence reported incomplete teardown (gen=%u)\n", activeGen);
+            suspendVetoed = false;
+            auto wifiTrace = [](uint16_t step, uint32_t a0, uint32_t a1, uint32_t a2) {
+                if (&::opd2404_sleep_trace_record) ::opd2404_sleep_trace_record(step, a0, a1, a2, true);
+            };
+            const int wowMode = __atomic_load_n(&gWowMode, __ATOMIC_ACQUIRE);
+            bool suspendOk = true;
+            bool klNeedCold = false;
+            if (!keptLinkActive) {
+                __atomic_store_n(&gWowWakeTriggered, 0u, __ATOMIC_RELEASE);
+                nw_wifi_status preSleepSt{};
+                if (published) nw_wifi_status_get(&preSleepSt);
+                const opd2404_wifi_wow_gate_input gateIn = {
+                    .mode = wowMode,
+                    .published = published,
+                    .linked = published && preSleepSt.state == NW_STA_UP && leaseSnapshot().up,
+                    .fw_restarting = restartSince != 0,
+                    .awdl_active = opd2404_wifi_awdl_running(),
+                    .cx_stays_on = !(opd2404_sleep_cx_will_collapse && opd2404_sleep_cx_will_collapse()),
+                    .pcie_l0_healthy = pciReady && gMsiDbi != nullptr && pcieLinkInL0(),
+                    .mhi_hooks_ready = (opd2404_wifi_wow_suspend != nullptr &&
+                                        opd2404_wifi_wow_resume != nullptr &&
+                                        opd2404_wifi_keeplink_suspend_hw != nullptr &&
+                                        opd2404_wifi_keeplink_resume_hw != nullptr &&
+                                        opd2404_wifi_keeplink_ensure_d0_hw != nullptr),
+                    .msi_ready = msiWowReady(),
+                    .gpio96_high = (wowMode <= kOpdWifiWowModePowerDown) ||
+                                   (!opd2404_wifi_wow_gpio96_is_high || opd2404_wifi_wow_gpio96_is_high()),
+                };
+                int gateReason = kOpdWifiWowReasonModeOff;
+                const bool tryKeepLink =
+                    opd2404_wifi_choose_sleep_action(&gateIn, &gateReason) == kOpdWifiSleepActionKeepLink;
+                liveWowStats.last_gate_reason = gateReason;
+
+                if (tryKeepLink) {
+                    keptLinkCfg = opd2404_wifi_wow_mode_config(wowMode);
+                    IOLog("OPD2404 ath12k: keep-link sleep attempt (gen=%u mode=%d wmi=%#x d3=%d l1=%d wake=%d)\n",
+                          activeGen, wowMode, keptLinkCfg.wmi_flags,
+                          keptLinkCfg.enter_d3hot ? 1 : 0, keptLinkCfg.enable_aspm_l1 ? 1 : 0,
+                          keptLinkCfg.arm_spi_wake ? 1 : 0);
+                    wifiTrace(182, activeGen, static_cast<uint32_t>(wowMode), keptLinkCfg.wmi_flags | 1u);
+                    const auto outcome = tryKeepLinkSuspend(keptLinkCfg, keptLinkCfg.arm_spi_wake, false, keptLinkPciSaved);
+                    if (outcome == kKlSuspendOk) {
+                        keptLinkActive = true;
+                        IOLog("OPD2404 ath12k: keep-link suspended (gen=%u mode=%d ms=%u)\n",
+                              activeGen, wowMode, liveWowStats.kl_last_suspend_ms);
+                    } else if (outcome == kKlSuspendDrainTimeout) {
+                        suspendOk = false;
+                        suspendVetoed = true;
+                        IOLog("OPD2404 ath12k: MSI drain timeout in keep-link attempt, vetoing sleep (gen=%u)\n",
+                              activeGen);
+                    } else {
+                        klNeedCold = (outcome == kKlSuspendNeedCold);
+                        IOLog("OPD2404 ath12k: keep-link suspend failed (outcome=%d m3_rc=%d), falling back to power-down (gen=%u)\n",
+                              static_cast<int>(outcome), liveWowStats.last_m3_rc, activeGen);
+                    }
+                    publishWowSnapshot();
+                }
+
+                if (!keptLinkActive && !suspendVetoed) {
+                    IOLog("OPD2404 ath12k: suspending wireless stack and PCIe0 for system sleep (gen=%u wow_reason=%d)\n",
+                          activeGen, gateReason);
+                    wifiTrace(181, activeGen, published ? 1u : 0u, __atomic_load_n(&gMsiState, __ATOMIC_ACQUIRE));
+                    if (published) wifiTrace(182, activeGen, restartSince ? 1u : 0u, 0u);
+                    suspendOk = klNeedCold
+                        ? coldTeardownAfterKeepLink(keptLinkPciSaved, true)
+                        : coldTeardownRadio(restartSince == 0, true, true);
+                    if (!suspendOk && published) {
+                        suspendVetoed = true;
+                        IOLog("OPD2404 ath12k: MSI drain timeout, vetoing PCIe0 power-down (gen=%u)\n", activeGen);
+                    } else {
+                        wifiTrace(186, activeGen, 0u, 0u);
+                        wifiTrace(187, activeGen, suspendOk ? 1u : 0u, 0u);
+                        if (!suspendOk) {
+                            IOLog("OPD2404 ath12k: PCIe0 suspend sequence reported incomplete teardown (gen=%u)\n", activeGen);
+                        }
+                    }
+                    publishWowSnapshot();
+                }
             }
             __atomic_add_fetch(&sleepCycles, 1u, __ATOMIC_RELAXED);
             __atomic_store_n(&gSleepAck, (request & ~1u) | (suspendOk ? 0u : 1u), __ATOMIC_RELEASE);
+            wifiTrace(188, activeGen, suspendOk ? 1u : 0u, keptLinkActive ? 1u : 0u);
             while (__atomic_load_n(&gSleepRequest, __ATOMIC_ACQUIRE) == request) {
+                if (keptLinkActive && __atomic_load_n(&gWowWakeTriggered, __ATOMIC_ACQUIRE)) {
+                    // Latch gPendingWifiWakeEpoch before clearing gWowWakeTriggered so
+                    // PadS2Idle's pre-freeze check never observes both flags zeroed.
+                    opd2404_sleep_request_wifi_wake();
+                    if (__atomic_exchange_n(&gWowWakeTriggered, 0u, __ATOMIC_ACQ_REL)) {
+                        ++liveWowStats.kl_wow_wakes;
+                        publishWowSnapshot();
+                        IOLog("OPD2404 ath12k: WoW wake IRQ on SPI 141, requesting system wake (gen=%u)\n", activeGen);
+                    }
+                }
                 assert_wait_timeout(event_t(&gSleepRequest), THREAD_UNINT, 250, NSEC_PER_MSEC);
-                if (__atomic_load_n(&gSleepRequest, __ATOMIC_ACQUIRE) != request) {
+                if (__atomic_load_n(&gSleepRequest, __ATOMIC_ACQUIRE) != request ||
+                    (keptLinkActive && __atomic_load_n(&gWowWakeTriggered, __ATOMIC_ACQUIRE))) {
                     clear_wait(current_thread(), THREAD_AWAKENED);
-                    break;
+                    if (__atomic_load_n(&gSleepRequest, __ATOMIC_ACQUIRE) != request) break;
+                    continue;
                 }
                 thread_block(THREAD_CONTINUE_NULL);
             }
 
             if (sleepRequested()) {
-                // Another sleep cycle arrived before wake completed.
+                // Another sleep cycle arrived before wake completed; clear any prior veto state.
+                suspendVetoed = false;
                 continue;
+            }
+            __atomic_store_n(&gWowWakeTriggered, 0u, __ATOMIC_RELEASE);
+
+            if (suspendVetoed) {
+                suspendVetoed = false;
+                if (published) {
+                    quietSince = 0;
+                    nextDpSnap = 0;
+                    continue;
+                }
+            }
+
+            if (keptLinkActive) {
+                keptLinkActive = false;
+                if (tryKeepLinkResume(keptLinkCfg, keptLinkCfg.arm_spi_wake, keptLinkPciSaved)) {
+                    publishWowSnapshot();
+                    if (&::opd2404_sleep_trace_record) ::opd2404_sleep_trace_record(289, activeGen, 2u, liveWowStats.kl_last_resume_ms, true);
+                    IOLog("OPD2404 ath12k: keep-link resumed without reconnect (gen=%u ms=%u)\n",
+                          activeGen, liveWowStats.kl_last_resume_ms);
+                    quietSince = 0;
+                    nextDpSnap = 0;
+                    continue;
+                }
+                publishWowSnapshot();
+                IOLog("OPD2404 ath12k: keep-link resume failed (m0_rc=%d), falling back to cold recovery (gen=%u)\n",
+                      liveWowStats.last_m0_rc, activeGen);
+                (void)coldTeardownAfterKeepLink(keptLinkPciSaved, false);
             }
 
             IOLog("OPD2404 ath12k: resuming wireless stack and retraining PCIe0 after wake (gen=%u)\n", activeGen);
@@ -980,6 +1472,56 @@ extern "C" void opd2404_wifi_start(bool trained) {
         }
 
         if (!restartSince) maybeActivateMsiMode();
+        const uint64_t stReq = __atomic_load_n(&gWowSelftestReq, __ATOMIC_ACQUIRE);
+        const int stMode = static_cast<int>(stReq & 0xffffffffu);
+        const uint32_t stGen = static_cast<uint32_t>(stReq >> 32);
+        if (stGen != 0u && stMode >= kOpdWifiWowModeKeepLink && stMode <= kOpdWifiWowModeMax) {
+            int stRc = 0;
+            if (!opd2404_wifi_wow_suspend || !opd2404_wifi_wow_resume ||
+                !opd2404_wifi_keeplink_suspend_hw || !opd2404_wifi_keeplink_resume_hw ||
+                !opd2404_wifi_keeplink_ensure_d0_hw) {
+                stRc = ENODEV;
+            } else if (restartSince || !pciReady || !gMsiDbi || !pcieLinkInL0()) {
+                stRc = EAGAIN;
+            } else {
+                const auto stCfg = opd2404_wifi_wow_mode_config(stMode);
+                opd2404_wifi_keeplink_pci_state stSaved{};
+                liveWowStats.last_gate_reason = kOpdWifiWowReasonOk;
+                const auto outcome = tryKeepLinkSuspend(stCfg, false, true, stSaved);
+                if (outcome == kKlSuspendDrainTimeout) {
+                    stRc = EBUSY;
+                } else if (outcome == kKlSuspendRolledBack) {
+                    stRc = EIO;
+                } else if (outcome == kKlSuspendNeedCold) {
+                    stRc = EIO;
+                    IOLog("OPD2404 ath12k: wow selftest mode=%d suspend left indeterminate state, recovering\n", stMode);
+                    (void)coldTeardownAfterKeepLink(stSaved, false);
+                    published = bringUpRadio(true);
+                    if (published) { nextRetryAt = 0; nextNetAttachAt = scheduleNetAttach(true); }
+                    else { nextRetryAt = pNow() + 10000; }
+                } else {
+                    IOSleep(1000);
+                    if (tryKeepLinkResume(stCfg, false, stSaved)) {
+                        IOLog("OPD2404 ath12k: wow selftest mode=%d OK (susp=%ums wake=%ums)\n",
+                              stMode, liveWowStats.kl_last_suspend_ms, liveWowStats.kl_last_resume_ms);
+                        stRc = 0;
+                    } else {
+                        stRc = EIO;
+                        IOLog("OPD2404 ath12k: wow selftest mode=%d resume failed (m0=%d), recovering\n",
+                              stMode, liveWowStats.last_m0_rc);
+                        (void)coldTeardownAfterKeepLink(stSaved, false);
+                        published = bringUpRadio(true);
+                        if (published) { nextRetryAt = 0; nextNetAttachAt = scheduleNetAttach(true); }
+                        else { nextRetryAt = pNow() + 10000; }
+                    }
+                }
+                publishWowSnapshot();
+            }
+            const uint64_t packed = (static_cast<uint64_t>(stGen) << 32) | static_cast<uint32_t>(stRc);
+            __atomic_store_n(&gWowSelftestResult, packed, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWowSelftestReq, 0ull, __ATOMIC_RELEASE);
+            if (!published) continue;
+        }
         const int requested = __atomic_exchange_n(&powerSaveRequest, -1, __ATOMIC_ACQ_REL);
         if (requested >= 0) {
             powerSave = requested;
@@ -1030,8 +1572,10 @@ extern "C" void opd2404_wifi_start(bool trained) {
                 gMsiResumeCount = __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE);
             }
             if (!restarting && nowSnap >= nextControlCheck) {
-                nextControlCheck = nowSnap + 500;
                 const uint64_t session = controlReady();
+                // Poll every 25 ms while waiting for unixnu-wpa_supplicant to attach after
+                // boot or cold wake, then relax back to 500 ms once connected.
+                nextControlCheck = nowSnap + (session ? 500u : 25u);
                 if (session != controlSession) {
                     if (controlSession && netAttached) {
                         opd2404_wifi_awdl_sleep_quiesce(true);
@@ -1055,8 +1599,15 @@ extern "C" void opd2404_wifi_start(bool trained) {
                         }
                     }
                 }
-                if (!session) controlKickClient();
-                else if (netAttached && !stallStage) opd2404_wifi_net_service();
+                if (!session) {
+                    if (nowSnap >= nextControlKick) {
+                        nextControlKick = nowSnap + 500u;
+                        controlKickClient();
+                    }
+                } else {
+                    nextControlKick = 0;
+                    if (netAttached && !stallStage) opd2404_wifi_net_service();
+                }
             }
             if (!restarting && controlSession && !netAttached && nextNetAttachAt && nowSnap >= nextNetAttachAt) {
                 if (tryAttachNetwork()) {
@@ -1283,6 +1834,7 @@ extern "C" void opd2404_wifi_start(bool trained) {
                 quietSince = 0;
             }
             __atomic_add_fetch(idle ? &idlePolls : &activePolls, 1u, __ATOMIC_RELAXED);
+            if (published && !controlSession && !restartSince && maxMs > 25u) maxMs = 25u;
             if (published && controlSession && !netAttached && nextNetAttachAt && maxMs > kNetAttachFastMs)
                 maxMs = static_cast<unsigned>(kNetAttachFastMs);
             if (awdlActive && maxMs > 5u) maxMs = 5u;

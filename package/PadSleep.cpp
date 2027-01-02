@@ -35,6 +35,10 @@ bool opd2404_ufs_sleep_unpark() __attribute__((weak_import));
 bool opd2404_gpu_system_sleep(bool) __attribute__((weak_import));
 bool opd2404_gpu_sleep_ready() __attribute__((weak_import));
 bool opd2404_glink_system_sleep(bool);
+bool opd2404_camera_system_sleep(bool);
+bool opd2404_audio_system_sleep(bool);
+bool opd2404_usb_system_sleep(bool) __attribute__((weak_import));
+bool opd2404_usb_sleep_ready(void) __attribute__((weak_import));
 extern "C" void opd2404_sensors_system_sleep(bool);
 extern "C" int opd2404_sensors_hall_closed(void) __attribute__((weak_import));
 extern "C" int opd2404_sensors_refresh_hall_on_wake(void) __attribute__((weak_import));
@@ -73,6 +77,9 @@ extern "C" bool opd2404_wdt_sleep_ready(void) __attribute__((weak_import));
 extern "C" void opd2404_wdt_sleep_prepare(void) __attribute__((weak_import));
 extern "C" void opd2404_wdt_sleep_tick(void) __attribute__((weak_import));
 extern "C" void opd2404_wdt_sleep_resume(void) __attribute__((weak_import));
+extern "C" void opd2404_wdt_s2idle_prepare(void) __attribute__((weak_import));
+extern "C" void opd2404_wdt_s2idle_resume(void) __attribute__((weak_import));
+extern "C" void opd2404_dp_system_shutdown(void) __attribute__((weak_import));
 extern "C" void opd2404_pmic_sw_hard_reset(void) __attribute__((weak_import));
 extern "C" void opd2404_cpu_idle_set_sleep_pause(bool pause) __attribute__((weak_import));
 extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
@@ -90,6 +97,7 @@ extern "C" int opd2404_camera_set_torch(int pct) __attribute__((weak_import));
 static const char opd2404_sleep_abi[] __attribute__((used)) = "opd2404-wifi-v3-sleep";
 extern "C" int opd2404_wifi_system_will_sleep(void) __attribute__((weak_import));
 extern "C" void opd2404_wifi_system_did_wake(bool slept) __attribute__((weak_import));
+extern "C" void opd2404_wifi_wow_kick_worker(void) __attribute__((weak_import));
 extern "C" void opd2404_rpmh_prepare_sleep_cx(void) __attribute__((weak_import));
 extern "C" int opd2404_rpmh_program_sleep_wake(bool enable) __attribute__((weak_import));
 extern "C" bool opd2404_rpmh_sleep_stats_read(uint32_t *, uint64_t *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -105,6 +113,8 @@ extern "C" void opd2404_power_button_swallow(void) __attribute__((weak_import));
 extern "C" bool opd2404_ufs_park(void) __attribute__((weak_import));
 extern "C" bool opd2404_ufs_unpark(void) __attribute__((weak_import));
 extern "C" unsigned opd2404_ufs_park_report(char *, size_t) __attribute__((weak_import));
+extern "C" void opd2404_sleep_trace_record(uint16_t, uint32_t, uint32_t, uint32_t, bool) __attribute__((weak_import));
+extern "C" unsigned int ml_get_cpu_number_local(void);
 
 namespace {
 
@@ -164,6 +174,7 @@ enum PadWakeSource : int32_t {
     kWakeHall = 1,
     kWakePower = 2,
     kWakeCharger = 3,
+    kWakeWifi = 4,
 };
 
 OSSharedPtr<IOMemoryMap> gTlmmMap;
@@ -177,6 +188,7 @@ volatile int32_t  gRegRc = -999;
 volatile uint32_t gHallRawAtSleep = 1U;
 volatile uint32_t gChargerOnlineAtSleep = 0U;
 volatile int32_t  gWakeSource = kWakeNone;
+volatile uint32_t s2LastFaultReason = 0;
 volatile uint32_t gSleepCount = 0;
 volatile uint32_t gHallWakes = 0;
 volatile uint32_t gPowerWakes = 0;
@@ -191,10 +203,22 @@ volatile int32_t gWifiSuspendStatus = 0;
 volatile uint32_t gHasPoweredOnMsgs = 0;
 volatile uint32_t gTickCount = 0;
 volatile uint32_t gSystemSleeping = 0;
-volatile bool     gDisplayWasAwake = false;
+// Serialized by the PM workloop. Include the current attempt before calling
+// each client because even a timeout can have published a request.
+enum SleepStep { kNoStep, kUsbStep, kCameraStep, kAudioStep, kSensorsStep,
+                 kPencilStep, kGlinkStep, kWifiStep, kIdleStep, kDisplayStep, kGpuStep };
+SleepStep gAttempted = kNoStep;
+bool gDisplayWasAwake, gClientRestoreFailed, gNeedDisplayRestore;
+uint32_t gRestoreFailures;
+uint32_t gFailedClient;
 volatile int32_t  gLastRpmhTcsCmds = 0;
 volatile int32_t  gButtonIrqRc = 1;    // 0: the power key raises INTID 513
 volatile uint32_t gButtonIrqs = 0;
+volatile uint32_t gSleepEpoch = 0;
+volatile uint32_t gPendingWakePressEpoch = 0;
+volatile uint32_t gPendingWifiWakeEpoch = 0;
+volatile uint32_t gWifiWakeReportedEpoch = 0;
+volatile int32_t  gLastButtonIrqCpu = -1;
 // ArmCpu calls the readiness hook only for an explicit deep-sleep=1.
 unsigned gDeepSleepMode = 0U;
 bool gUfsParked = false;
@@ -254,6 +278,7 @@ void sleepPrepare()
         !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE) &&
         (!&opd2404_gop_asleep || opd2404_gop_asleep()) &&
         (!&opd2404_gpu_sleep_ready || opd2404_gpu_sleep_ready()) &&
+        (!&opd2404_usb_sleep_ready || opd2404_usb_sleep_ready()) &&
         &opd2404_ufs_sleep_park && opd2404_ufs_sleep_park()) {
         gParked = true;
         const int rc = opd2404_rpmh_program_sleep_wake(true);
@@ -437,92 +462,160 @@ const armcpu_sleep_board gBoard = {
     10U, // CNTV fallback if the RTC APID is unavailable or already owned.
 };
 
+bool prepareClients()
+{
+    gDisplayWasAwake = !(&opd2404_gop_asleep && opd2404_gop_asleep());
+    __atomic_store_n(&gWifiSuspendStatus, 0, __ATOMIC_RELEASE);
+    gAttempted = kUsbStep;
+    if (&opd2404_usb_system_sleep && !opd2404_usb_system_sleep(true)) return false;
+    if (&opd2404_camera_set_torch) {
+        const int rc = opd2404_camera_set_torch(0);
+        if (rc != 0 && rc != ENODEV) {
+            IOLog("OPD2404 sleep: torch off failed (%d)\n", rc);
+            return false;
+        }
+    }
+    gAttempted = kCameraStep;
+    if (!opd2404_camera_system_sleep(true)) return false;
+    gAttempted = kAudioStep;
+    if (!opd2404_audio_system_sleep(true)) return false;
+    gAttempted = kSensorsStep;
+    opd2404_sensors_system_sleep(true);
+    gAttempted = kPencilStep;
+    opd2404_pencil_system_sleep(true);
+    gAttempted = kGlinkStep;
+    if (!opd2404_glink_system_sleep(true)) return false;
+    gAttempted = kWifiStep;
+    if (&opd2404_wifi_system_will_sleep) {
+        const int status = opd2404_wifi_system_will_sleep();
+        __atomic_store_n(&gWifiSuspendStatus, status, __ATOMIC_RELEASE);
+        if (status) {
+            IOLog("OPD2404 sleep: wireless suspend failed (%d)\n", status);
+            return false;
+        }
+    }
+    gAttempted = kIdleStep;
+    if (&opd2404_cpu_idle_set_sleep_pause) opd2404_cpu_idle_set_sleep_pause(true);
+    gAttempted = kDisplayStep;
+    if (gDisplayWasAwake && &opd2404_display_sleep_request) opd2404_display_sleep_request(true);
+    gAttempted = kGpuStep;
+    return !&opd2404_gpu_system_sleep || opd2404_gpu_system_sleep(true);
+}
+
+void restoreClients(bool slept)
+{
+    const SleepStep step = gAttempted;
+    const bool prepared = gClientsReady;
+    gAttempted = kNoStep;
+    gClientsReady = false;
+    if (step == kNoStep) return;
+    bool ok = true;
+    if (step >= kGpuStep && &opd2404_gpu_system_sleep && !opd2404_gpu_system_sleep(false)) {
+        // Only treat GPU restore failure as fatal when GPU sleep preparation actually completed.
+        if (slept || prepared) ok = false;
+    }
+    // Defer display unblank until all non-display clients finish restoring and gSystemSleeping clears.
+    if (!slept && step >= kDisplayStep && gDisplayWasAwake)
+        gNeedDisplayRestore = true;
+    if (step >= kIdleStep && &opd2404_cpu_idle_set_sleep_pause) opd2404_cpu_idle_set_sleep_pause(false);
+    if (step >= kWifiStep && &opd2404_wifi_system_will_sleep && &opd2404_wifi_system_did_wake)
+        opd2404_wifi_system_did_wake(slept);
+    if (step >= kGlinkStep && !opd2404_glink_system_sleep(false)) ok = false;
+    if (step >= kPencilStep) opd2404_pencil_system_sleep(false);
+    if (step >= kSensorsStep) opd2404_sensors_system_sleep(false);
+    if (step >= kAudioStep && !opd2404_audio_system_sleep(false)) ok = false;
+    if (step >= kCameraStep && !opd2404_camera_system_sleep(false)) ok = false;
+    if (step >= kUsbStep && &opd2404_usb_system_sleep && !opd2404_usb_system_sleep(false)) ok = false;
+    if (!ok) {
+        gClientRestoreFailed = true;
+        __atomic_add_fetch(&gRestoreFailures, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&opd2404_sleep_ready, 0, __ATOMIC_RELEASE);
+        IOLog("OPD2404 sleep: client restore incomplete, disabling further sleep\n");
+    }
+}
+
 IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void *, vm_size_t)
 {
     IOPMrootDomain *root = IOService::getPMRootDomain();
     switch (message) {
     case kIOMessageSystemWillSleep:
-        __atomic_store_n(&gSystemSleeping, 1U, __ATOMIC_RELEASE);
+        if (__atomic_exchange_n(&gSystemSleeping, 1U, __ATOMIC_SEQ_CST)) break;
         __atomic_fetch_add(&gWillSleepMsgs, 1U, __ATOMIC_RELAXED);
-        if (&opd2404_camera_set_torch) {
-            const int torchRc = opd2404_camera_set_torch(0);
-            if (torchRc != 0 && torchRc != ENODEV) {
-                IOLog("OPD2404 sleep: torch off failed (%d)\n", torchRc);
-            }
+        __atomic_fetch_add(&gSleepEpoch, 1U, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&gPendingWakePressEpoch, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPendingWifiWakeEpoch, 0U, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWifiWakeReportedEpoch, 0U, __ATOMIC_RELEASE);
+        gClientsReady = false;
+        gNeedDisplayRestore = false;
+        if (!gClientRestoreFailed) gClientsReady = prepareClients();
+        __atomic_store_n(&gFailedClient, gClientsReady ? 0u : unsigned(gAttempted), __ATOMIC_RELEASE);
+        if (!gClientsReady) restoreClients(false);
+        else if (gButtonIrqRc == 0) {
+            // Clear any stale awake PON/Arbiter latch (e.g. from pressing the power
+            // button to turn off the screen) BEFORE unmasking SPI 513, otherwise
+            // unmasking fires buttonAwake() immediately and self-wakes sleep.
+            (void)opd2404_power_button_irq_clear();
+            (void)armcpu_spi_mask(kSpmiPeriphIntid, false);
         }
-        gClientsReady = opd2404_glink_system_sleep(true);
-        gDisplayWasAwake = !(&opd2404_gop_asleep && opd2404_gop_asleep());
-        __atomic_store_n(&gWifiSuspendStatus, 0, __ATOMIC_RELEASE);
-        if (&opd2404_wifi_system_will_sleep) {
-            const int status = opd2404_wifi_system_will_sleep();
-            __atomic_store_n(&gWifiSuspendStatus, status, __ATOMIC_RELEASE);
-            if (status) {
-                gClientsReady = false;
-                if (&opd2404_wifi_system_did_wake) opd2404_wifi_system_did_wake(false);
-            }
-            if (status) IOLog("OPD2404 sleep: wireless suspend %s\n",
-                              status < 0 ? "timed out" : "failed");
-        }
-        if (&opd2404_cpu_idle_set_sleep_pause) {
-            opd2404_cpu_idle_set_sleep_pause(true);
-        }
-        if (gDisplayWasAwake && &opd2404_display_sleep_request) {
-            opd2404_display_sleep_request(true);
-        }
-        if (&opd2404_gpu_system_sleep && !opd2404_gpu_system_sleep(true)) gClientsReady = false;
-        opd2404_sensors_system_sleep(true);
-        opd2404_pencil_system_sleep(true);
-        if (gButtonIrqRc == 0) (void)armcpu_spi_mask(kSpmiPeriphIntid, false);
         break;
     case kIOMessageSystemWillNotSleep:
+        if (&opd2404_wdt_s2idle_resume) opd2404_wdt_s2idle_resume();
+        if (&opd2404_wdt_sleep_resume) opd2404_wdt_sleep_resume();
+        restoreClients(false);
         __atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
-        if (&opd2404_wdt_sleep_resume) {
-            opd2404_wdt_sleep_resume();
-        }
-        opd2404_pencil_system_sleep(false);
-        opd2404_sensors_system_sleep(false);
-        (void)opd2404_glink_system_sleep(false);
-        if (&opd2404_gpu_system_sleep) (void)opd2404_gpu_system_sleep(false);
-        if (&opd2404_cpu_idle_set_sleep_pause) {
-            opd2404_cpu_idle_set_sleep_pause(false);
-        }
-        if (gDisplayWasAwake && &opd2404_gop_asleep && opd2404_gop_asleep() && &opd2404_display_sleep_request) {
-            opd2404_display_sleep_request(false);
-        }
-        if (&opd2404_wifi_system_did_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
-            opd2404_wifi_system_did_wake(false);
+        if (gNeedDisplayRestore) {
+            gNeedDisplayRestore = false;
+            if (&opd2404_display_sleep_request) opd2404_display_sleep_request(false);
         }
         if (opd2404_bt_system_wake) {
             opd2404_bt_system_wake();
         }
         break;
+    case kIOMessageSystemWillRestart:
+    case kIOMessageSystemWillPowerOff:
+        if (&opd2404_dp_system_shutdown) opd2404_dp_system_shutdown();
+        break;
     case kIOMessageSystemWillPowerOn: {
         const int32_t src = __atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE);
-        if (root && src != kWakeNone) {
+        const uint32_t faultReason = __atomic_load_n(&s2LastFaultReason, __ATOMIC_ACQUIRE);
+        if (root && (src != kWakeNone || faultReason != 0u)) {
             const char *reason = (src == kWakeHall) ? "OPD2404 Hall Lid"
                                : (src == kWakeCharger) ? "OPD2404 Charger Plug"
-                                                       : "OPD2404 Power Button";
+                               : (src == kWakeWifi) ? "OPD2404 WiFi WoW"
+                               : (src == kWakePower) ? "OPD2404 Power Button"
+                                                     : "OPD2404 S2idle Fault";
             root->claimSystemWakeEvent(root, kWakeEventSource, reason);
+            // Promote explicit user/WoW wake events out of DarkWake immediately instead
+            // of waiting for background maintenance tasks or looping in DarkWake.
+            if (src == kWakePower || src == kWakeHall || src == kWakeWifi) {
+                if (src == kWakeWifi) {
+                    const uint32_t ep = __atomic_load_n(&gSleepEpoch, __ATOMIC_ACQUIRE);
+                    if (ep != 0u) __atomic_store_n(&gWifiWakeReportedEpoch, ep, __ATOMIC_RELEASE);
+                    if (&opd2404_wifi_wow_kick_worker) opd2404_wifi_wow_kick_worker();
+                }
+                root->requestUserActive(root, reason);
+            }
         }
         break;
     }
     case kIOMessageSystemHasPoweredOn: {
         __atomic_fetch_add(&gHasPoweredOnMsgs, 1U, __ATOMIC_RELAXED);
+        if (&opd2404_wdt_s2idle_resume) {
+            opd2404_wdt_s2idle_resume();
+        }
         if (&opd2404_wdt_sleep_resume) {
             opd2404_wdt_sleep_resume();
         }
+        const bool prepared = gClientsReady;
+        gNeedDisplayRestore = false;
+        restoreClients(prepared);
         const bool lidClosed = (&opd2404_sensors_refresh_hall_on_wake != nullptr)
             ? (opd2404_sensors_refresh_hall_on_wake() != 0)
             : ((&opd2404_sensors_hall_closed != nullptr) && opd2404_sensors_hall_closed() != 0);
-        __atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
-        opd2404_pencil_system_sleep(false);
-        opd2404_sensors_system_sleep(false);
-        (void)opd2404_glink_system_sleep(false);
-        if (&opd2404_gpu_system_sleep) (void)opd2404_gpu_system_sleep(false);
-        if (&opd2404_cpu_idle_set_sleep_pause) {
-            opd2404_cpu_idle_set_sleep_pause(false);
-        }
         const int32_t src = __atomic_load_n(&gWakeSource, __ATOMIC_ACQUIRE);
+        // Display requests may synchronously enter DP AUX. All clients,
+        // including the USB clock checks, must finish before opening this gate.
+        __atomic_store_n(&gSystemSleeping, 0U, __ATOMIC_RELEASE);
         const bool clamshell = lidClosed && opd2404_clamshell_eligible();
         const bool keepDark = lidClosed && !clamshell &&
                               src != kWakeHall && src != kWakePower;
@@ -550,13 +643,11 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
                 opd2404_display_sleep_request(false);
             }
         }
-        if (&opd2404_wifi_system_did_wake && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE)) {
-            opd2404_wifi_system_did_wake(true);
-        }
         if (root && !keepDark) {
             root->requestUserActive(root, src == kWakeHall ? "OPD2404 Hall Lid" :
                                          (src == kWakeCharger ? "OPD2404 Charger Plug" :
-                                         (src == kWakePower ? "OPD2404 Power Button" : "OPD2404 PlatformWake")));
+                                         (src == kWakePower ? "OPD2404 Power Button" :
+                                         (src == kWakeWifi ? "OPD2404 WiFi WoW" : "OPD2404 PlatformWake"))));
         }
         if (opd2404_bt_system_wake) {
             opd2404_bt_system_wake();
@@ -570,12 +661,23 @@ IOReturn sleepWakeInterest(void *, void *, natural_t message, IOService *, void 
 }
 
 // ArmCpu keeps only those wake lines on during the sleep that were on before, and nothing else uses the power key's. Awake it is not
-// expected: the handler turns it off, and the next sleep turns it on again. A press while the system is going to sleep only counts.
+// expected: the handler turns it off, and the next sleep turns it on again. A press while the system is going to sleep latches
+// gPendingWakePressEpoch so prepareWait() never silently drops a short press in the SystemWillSleep -> IOCPUSleepKernel window.
 void buttonAwake(void *)
 {
     static uint32_t taken;
-    opd2404_power_button_irq_clear();
-    if (!__atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) || ++taken > 1000U) {
+    __atomic_store_n(&gLastButtonIrqCpu, static_cast<int32_t>(ml_get_cpu_number_local()), __ATOMIC_RELEASE);
+    const bool cleared = opd2404_power_button_irq_clear();
+    if (__atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE)) {
+        if (cleared) {
+            const uint32_t ep = __atomic_load_n(&gSleepEpoch, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&gPendingWakePressEpoch, ep, __ATOMIC_RELEASE);
+        }
+        if (++taken > 1000U) {
+            taken = 0;
+            (void)armcpu_spi_mask(kSpmiPeriphIntid, true);
+        }
+    } else {
         taken = 0;
         (void)armcpu_spi_mask(kSpmiPeriphIntid, true);
     }
@@ -597,8 +699,12 @@ void armButtonInterrupt()
     __atomic_store_n(&gButtonIrqRc, rc, __ATOMIC_RELEASE);
 }
 
+void configureM1();
+void armSleepTraceIfRequested();
+
 void initWorker(void *, wait_result_t)
 {
+    configureM1();
     thread_set_thread_name(current_thread(), "caihong-sleep");
 
     PE_parse_boot_argn("deep-sleep", &gDeepSleepMode, sizeof(gDeepSleepMode));
@@ -681,6 +787,7 @@ void initWorker(void *, wait_result_t)
     }
     __atomic_store_n(&opd2404_sleep_ready, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&gStage, 2, __ATOMIC_RELEASE);
+    armSleepTraceIfRequested();
     // Note: 0x0b220000 (qcom,pineapple-pdc) is EL2/TZ stage-2 protected under Gunyah;
     // ABL/QTEE already enables PDC pin 1 (SPMI INTID 513) and TLMM wake-up paths.
 
@@ -710,11 +817,19 @@ void initWorker(void *, wait_result_t)
 
 } // namespace
 
+#include "PadS2Idle.inc"
+
 // Called on the boot core after the other CPUs stop, immediately before PSCI.
 // Never drop CX with a live link, a failed Wi-Fi suspend or missing restore hooks.
 extern "C" bool opd2404_deep_sleep_ready(void)
 {
-    if (!gParked && !gUfsParked && gDeepSleepMode == 1U && !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE) &&
+    if (!gParked && !gUfsParked && gDeepSleepMode == 1U && gClientsReady &&
+        __atomic_load_n(&opd2404_sleep_ready, __ATOMIC_ACQUIRE) &&
+        &opd2404_wdt_sleep_ready && opd2404_wdt_sleep_ready() &&
+        (!&opd2404_gop_asleep || opd2404_gop_asleep()) &&
+        (!&opd2404_gpu_sleep_ready || opd2404_gpu_sleep_ready()) &&
+        (!&opd2404_usb_sleep_ready || opd2404_usb_sleep_ready()) &&
+        !__atomic_load_n(&gWifiSuspendStatus, __ATOMIC_ACQUIRE) &&
         &opd2404_rpmh_program_sleep_wake && &opd2404_ufs_park && &opd2404_ufs_unpark && opd2404_ufs_park()) {
         const int commands = opd2404_rpmh_program_sleep_wake(true);
         __atomic_store_n(&gLastRpmhTcsCmds, commands, __ATOMIC_RELEASE);
@@ -779,7 +894,7 @@ extern "C" void opd2404_handle_lid_state(bool closed)
 
 extern "C" bool opd2404_system_sleep_in_progress(void)
 {
-    return __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0U;
+    return __atomic_load_n(&gSystemSleeping, __ATOMIC_SEQ_CST) != 0U;
 }
 
 extern "C" void opd2404_sleep_start(void)
@@ -885,8 +1000,88 @@ extern "C" unsigned opd2404_sleep_report(char *out, size_t size)
     if (n < 0 || static_cast<size_t>(n) >= size) return 0;
     size_t used = n;
     auto append = [&](int len) { if (len > 0) used += size_t(len) < size-used ? size_t(len) : size-used-1; };
-    append(snprintf(out+used, size-used, "  ready=%d veto=%u disk_fail=%u ipcc=%u rtc=%u\n",
-        __atomic_load_n(&opd2404_sleep_ready,__ATOMIC_ACQUIRE),gAborted,gDiskFailures,gDoorbells,gAlarmTicks));
+    append(snprintf(out+used, size-used, "  ready=%d veto=%u disk_fail=%u ipcc=%u rtc=%u restore_fail=%u\n",
+        __atomic_load_n(&opd2404_sleep_ready,__ATOMIC_ACQUIRE),gAborted,gDiskFailures,gDoorbells,gAlarmTicks,
+        __atomic_load_n(&gRestoreFailures, __ATOMIC_RELAXED)));
+    if (m1Mode) append(snprintf(out + used, size - used,
+        "  m1 gen=%u phase=%u result=%u parked=%#x frozen=%#x returned=%#x wait_us=%llu\n",
+        m1.load(m1.generation), m1.load(m1.phase), m1.load(m1.result), m1.load(m1.parked),
+        m1.load(m1.frozen), m1.load(m1.returned), __atomic_load_n(&m1.waitUs,__ATOMIC_ACQUIRE)));
+    if (m1Mode) append(snprintf(out + used, size - used,
+        "  m1_gate mode=%u exp=%u ms=%u cap=%u blocked=%#x last=%#x usb=%#x client=%u online=%#x step=%u rtc_available=%u c4mask=%#x ufs_park=%u\n",
+        m1Mode, m1Experiment, m1Duration, m1StageCap, m1Blockers(m1Mode), m1.load(m1LastDeny),
+        &opd2404_usb_m1_blockers ? opd2404_usb_m1_blockers() : ~0u,
+        m1.load(gFailedClient), m1.load(m1Hardware.onlineMask), m1.load(m1Hardware.failedStep),
+        unsigned(gRtcAvailable), s2C4MaskCfg, s2UseUfsPark));
+    if (m1Experiment >= 2u) {
+        uint32_t c4Att = 0, c4Cold = 0, c4Warm = 0, c4Err = 0;
+        for (unsigned c = 0; c < 8u; ++c) {
+            c4Att += __atomic_load_n(&s2C4Att[c], __ATOMIC_RELAXED);
+            c4Cold += __atomic_load_n(&s2C4Cold[c], __ATOMIC_RELAXED);
+            c4Warm += __atomic_load_n(&s2C4Warm[c], __ATOMIC_RELAXED);
+            c4Err += __atomic_load_n(&s2C4Err[c], __ATOMIC_RELAXED);
+        }
+        append(snprintf(out + used, size - used,
+            "  s2_depth cyc=%u asleep_ms=%llu wake_intid=%u spur=%u ticks=%u wifi_wakes=%u(g96=%u) "
+            "c4=(att=%u,cold=%u,warm=%u,err=%u) d4=(att=%u,cold=%u,warm=%u,denied=%u) "
+            "sec_fb=%u boot_fb=%u drains=%u bcast=%u ppi27=%u\n",
+            __atomic_load_n(&s2Cycles, __ATOMIC_RELAXED),
+            static_cast<unsigned long long>(__atomic_load_n(&s2TotalAsleepUs, __ATOMIC_RELAXED) / 1000ULL),
+            __atomic_load_n(&s2LastWakeIntid, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2SpuriousIrqs, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2MaintTicks, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2WifiWakes, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2Gpio96Wakes, __ATOMIC_RELAXED),
+            c4Att, c4Cold, c4Warm, c4Err,
+            __atomic_load_n(&s2D4Att, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2D4Cold, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2D4Warm, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2D4Denied, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2SecWfiFallbacks, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2BootWfiFallbacks, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2SecLocalDrains, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2BcastTicks, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2Ppi27Ticks, __ATOMIC_RELAXED)));
+        append(snprintf(out + used, size - used,
+            "  s2_ctrl direct=%u latch=%u storm=%u(id=%u) ipcc=%u rescue=%u(cfg=%us) wdt_err=%u "
+            "q=(tot=%u,fail=%u,us=%llu) fault=%u prep_fail=%u pre=(hppir=%u,pend=0x%x,bist=%u) late=0x%x tb_delta=%llu cnt_delta=%llu\n",
+            __atomic_load_n(&s2WakeDirectIrq, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2WakeLatchFallback, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2StormExits, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2LastStormIntid, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&s2IpccDrains, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2RescueExits, __ATOMIC_RELAXED),
+            s2RescueSec,
+            __atomic_load_n(&s2WdtErrors, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2TotalQuantums, __ATOMIC_RELAXED),
+            __atomic_load_n(&s2QuantumFails, __ATOMIC_RELAXED),
+            static_cast<unsigned long long>(__atomic_load_n(&s2LastQuantumUs, __ATOMIC_ACQUIRE)),
+            __atomic_load_n(&s2LastFaultReason, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&s2PrepFailStep, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&s2LastPreClearHppir, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&s2LastPreClearPend, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&s2LastPreClearBcast, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&s2LateMissingMask, __ATOMIC_ACQUIRE),
+            static_cast<unsigned long long>(__atomic_load_n(&s2TimebaseDeltaTicks, __ATOMIC_ACQUIRE)),
+            static_cast<unsigned long long>(__atomic_load_n(&s2SleepCntvctDelta, __ATOMIC_ACQUIRE))));
+    }
+    if (&opd2404_s2idle_gic_probe_spi) {
+        int32_t cpu513 = -1;
+        uint64_t r513 = 0;
+        uint32_t p513 = 0, fl513 = 0;
+        uint8_t ponRt = 0, ponLat = 0;
+        uint32_t arbR = 0, chSts = 0;
+        if (&opd2404_power_button_pon_diag) {
+            opd2404_power_button_pon_diag(&ponRt, &ponLat, &arbR, &chSts);
+        }
+        if (opd2404_s2idle_gic_probe_spi(kSpmiPeriphIntid, &cpu513, &r513, &p513, &fl513)) {
+            append(snprintf(out + used, size - used,
+                "  spi513 cpu=%d router=0x%llx prio=0x%02x fl=0x%x btn_cpu=%d pon=(rt=0x%02x,lat=0x%02x,arb=%u,ch=0x%x)\n",
+                cpu513, static_cast<unsigned long long>(r513), p513, fl513,
+                __atomic_load_n(&gLastButtonIrqCpu, __ATOMIC_ACQUIRE),
+                ponRt, ponLat, arbR, chSts));
+        }
+    }
     if (gSmemMap) {
         const struct { const char *name; uint16_t host, item; } parts[] = {
             {"modem",1,605},{"wpss",13,605},{"adsp",2,606},{"cdsp",5,607},
@@ -908,6 +1103,21 @@ extern "C" unsigned opd2404_sleep_report(char *out, size_t size)
         used += opd2404_ufs_park_report(out + used, size - used);
     }
     return static_cast<unsigned>(used);
+}
+
+extern "C" void opd2404_sleep_request_wifi_wake(void)
+{
+    const uint32_t ep = __atomic_load_n(&gSleepEpoch, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gWakeSource, kWakeWifi, __ATOMIC_RELEASE);
+    if (ep != 0u && __atomic_load_n(&gSystemSleeping, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&gPendingWifiWakeEpoch, ep, __ATOMIC_RELEASE);
+    }
+    if (ep != 0u && __atomic_exchange_n(&gWifiWakeReportedEpoch, ep, __ATOMIC_ACQ_REL) == ep) {
+        return;
+    }
+    if (auto *root = IOService::getPMRootDomain()) {
+        root->requestUserActive(root, "OPD2404 WiFi WoW");
+    }
 }
 
 extern "C" bool opd2404_sleep_can_wait() { return gPrepared; }

@@ -22,9 +22,17 @@
 #define OPD2404_WIFI_GCC_VOTE0_MASK       ((1u << 12) | (1u << 19) | (1u << 22))
 #define OPD2404_WIFI_GCC_VOTE8_OFF        0x52008u
 #define OPD2404_WIFI_GCC_VOTE8_MASK       0x7fu
+#define OPD2404_WIFI_GCC_GDSC_VOTE_OFF    0x5214cu
+#define OPD2404_WIFI_GCC_GDSC_VOTE_MASK   ((1u << 0) | (1u << 3))
 #define OPD2404_WIFI_GCC_PCIE0_GDSC_OFF   0x6b004u
+#define OPD2404_WIFI_GCC_PCIE0_CFG_GDSC   0x6b008u
+#define OPD2404_WIFI_GCC_CFG_AHB_CBCR     0x6b020u
+#define OPD2404_WIFI_GCC_MSTR_AXI_CBCR    0x6b02cu
+#define OPD2404_WIFI_GCC_SLV_AXI_CBCR     0x6b038u
+#define OPD2404_WIFI_GCC_SLV_Q2A_CBCR     0x6b03cu
 #define OPD2404_WIFI_GCC_PIPE_MUX_OFF     0x6b070u
 #define OPD2404_WIFI_GCC_PHY_GDSC_OFF     0x6c000u
+#define OPD2404_WIFI_GCC_PHY_CFG_GDSC     0x6c004u
 #define OPD2404_WIFI_PIPE_MUX_XO          2u
 
 #define OPD2404_WIFI_PARF_PHY_CTRL_OFF    0x40u
@@ -64,17 +72,42 @@ static inline bool opd2404_wifi_hw_bits(
     return true;
 }
 
+static inline bool opd2404_wifi_pcie_mmio_ready(
+    const struct opd2404_wifi_pci_hw_ops *ops, void *ctx)
+{
+    if (!ops || !ops->read32) return false;
+    const uint32_t core_gdsc = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
+    if (core_gdsc == 0xffffffffu || (core_gdsc & (1u << 31)) == 0u) return false;
+    const uint32_t vote0 = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_VOTE0_OFF);
+    if (vote0 == 0xffffffffu || (vote0 & OPD2404_WIFI_GCC_VOTE0_MASK) != OPD2404_WIFI_GCC_VOTE0_MASK)
+        return false;
+    const uint32_t vote8 = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_VOTE8_OFF);
+    if (vote8 == 0xffffffffu || (vote8 & OPD2404_WIFI_GCC_VOTE8_MASK) != OPD2404_WIFI_GCC_VOTE8_MASK)
+        return false;
+    const uint32_t branches[4] = {
+        OPD2404_WIFI_GCC_CFG_AHB_CBCR,
+        OPD2404_WIFI_GCC_MSTR_AXI_CBCR,
+        OPD2404_WIFI_GCC_SLV_AXI_CBCR,
+        OPD2404_WIFI_GCC_SLV_Q2A_CBCR,
+    };
+    for (unsigned i = 0; i < 4u; ++i) {
+        const uint32_t v = ops->read32(ctx, kOpdWifiMmioGcc, branches[i]);
+        if (v == 0xffffffffu || (v & (1u << 31)) != 0u) return false;
+    }
+    return true;
+}
+
 // Ordered PCIe0 + WCN7850 WLAN power-down for s2idle:
-//   1. Disable Endpoint & Root Port bus mastering/MMIO and mask DBI iMSI when clocked
+//   1. Disable Endpoint & Root Port bus mastering/MMIO and mask DBI iMSI ONLY when
+//      Core GDSC and all PCIe0 GCC branch clocks are confirmed active (prevents NoC fault)
 //   2. Stop PARF LTSSM and verify exit from L0 (0x11)
 //   3. Assert PERST# (GPIO 94 low), wait >= 2 ms, then deassert WLAN_EN (GPIO 16 low);
 //      BT_EN (GPIO 17) and shared RPMh WCN rails remain untouched for Bluetooth coexistence
-//   4. Power down PARF PHY and switch GCC pipe_clk mux back to safe XO source (2)
+//   4. Power down PARF PHY (only while clocked) and switch GCC pipe_clk mux to XO (2)
 //   5. Drop PCIe0 clock votes in GCC 0x52008 (0x7f) and 0x52000 (bits 12,19,22) only
-//   6. Disable TCSR clkref (0x100 bit 0) and collapse PCIe0 PHY + Core GDSCs
-// Always completes the electrical pin/clock teardown even if an intermediate register
-// read faults or LTSSM drain times out, while reporting false so the caller can account
-// for incomplete suspend state.
+//   6. Disable TCSR clkref (0x100 bit 0) and withdraw APCS GDSC collapse votes in
+//      GCC 0x5214c (bits 0 and 3, per SM8650 gcc-sm8650.c VOTABLE | POLL_CFG_GDSCR)
+//      plus direct GDSCR SW_COLLAPSE, then confirm power-down completion.
 static inline bool opd2404_wifi_pci_suspend_sequence(
     const struct opd2404_wifi_pci_hw_ops *ops, void *ctx, bool endpoint_reachable)
 {
@@ -83,9 +116,9 @@ static inline bool opd2404_wifi_pci_suspend_sequence(
     bool all_ok = true;
     const uint32_t core_gdsc = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
     if (core_gdsc == 0xffffffffu) all_ok = false;
-    const bool core_powered = (core_gdsc != 0xffffffffu) && ((core_gdsc & (1u << 31)) != 0u);
+    const bool mmio_ready = opd2404_wifi_pcie_mmio_ready(ops, ctx);
 
-    if (core_powered) {
+    if (mmio_ready) {
         const uint32_t live_dbg = ops->read32(ctx, kOpdWifiMmioDbi, OPD2404_WIFI_DBI_PORT_DEBUG0_OFF);
         const bool link_in_l0 = (live_dbg != 0xffffffffu) && ((live_dbg & 0x3fu) == 0x11u);
         if (endpoint_reachable && link_in_l0) {
@@ -139,7 +172,7 @@ static inline bool opd2404_wifi_pci_suspend_sequence(
         all_ok = false;
     }
 
-    if (core_powered) {
+    if (mmio_ready) {
         if (!opd2404_wifi_hw_bits(ops, ctx, kOpdWifiMmioParf, OPD2404_WIFI_PARF_PHY_CTRL_OFF, 1u, 1u)) {
             all_ok = false;
         }
@@ -162,17 +195,31 @@ static inline bool opd2404_wifi_pci_suspend_sequence(
         all_ok = false;
     }
 
-    // Collapse PHY and Core GDSCs (SW_COLLAPSE bit 0 = 1) and confirm readback.
+    // Withdraw SM8650 VOTABLE GDSC votes in 0x5214c (BIT(0)=pcie_0_gdsc, BIT(3)=pcie_0_phy_gdsc)
+    // and assert direct SW_COLLAPSE in both GDSCRs.
+    const bool voteCollapsed = opd2404_wifi_hw_bits(
+        ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_GDSC_VOTE_OFF,
+        OPD2404_WIFI_GCC_GDSC_VOTE_MASK, OPD2404_WIFI_GCC_GDSC_VOTE_MASK);
     const bool phyCollapsed = opd2404_wifi_hw_bits(
         ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PHY_GDSC_OFF, 1u, 1u);
     const bool coreCollapsed = opd2404_wifi_hw_bits(
         ops, ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PCIE0_GDSC_OFF, 1u, 1u);
-    if (!phyCollapsed || !coreCollapsed) all_ok = false;
-    // SW_COLLAPSE is a request. Also wait for both PWR_ON bits to fall.
-    for (unsigned poll = 0; poll < 50; ++poll) {
+    if (!voteCollapsed || !phyCollapsed || !coreCollapsed) all_ok = false;
+    // Wait for both SM8650 POLL_CFG_GDSCR domains to confirm collapse via valid
+    // CFG_GDSCR GDSC_POWER_DOWN_COMPLETE (bit 15) and non-faulting GDSCR readback.
+    for (unsigned poll = 0; poll < 50u; ++poll) {
+        const uint32_t vote_after = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_GDSC_VOTE_OFF);
         const uint32_t phy_after = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PHY_GDSC_OFF);
         const uint32_t core_after = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PCIE0_GDSC_OFF);
-        if ((phy_after & 0x80000001u) == 1u && (core_after & 0x80000001u) == 1u)
+        const uint32_t phy_cfg = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PHY_CFG_GDSC);
+        const uint32_t core_cfg = ops->read32(ctx, kOpdWifiMmioGcc, OPD2404_WIFI_GCC_PCIE0_CFG_GDSC);
+        const bool vote_ok = (vote_after != 0xffffffffu) &&
+            ((vote_after & OPD2404_WIFI_GCC_GDSC_VOTE_MASK) == OPD2404_WIFI_GCC_GDSC_VOTE_MASK);
+        const bool phy_off = (phy_after != 0xffffffffu) && (phy_cfg != 0xffffffffu) &&
+            ((phy_cfg & (1u << 15)) != 0u);
+        const bool core_off = (core_after != 0xffffffffu) && (core_cfg != 0xffffffffu) &&
+            ((core_cfg & (1u << 15)) != 0u);
+        if (vote_ok && phy_off && core_off)
             return all_ok;
         ops->sleep_ms(ctx, 1u);
     }

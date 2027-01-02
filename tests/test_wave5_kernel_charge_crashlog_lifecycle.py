@@ -168,6 +168,89 @@ int main(void) {
                 )
                 subprocess.run([str(exe)], check=True)
 
+    def test_kernel_support_sysctl_no_large_stack_buffers(self):
+        import re
+        ks = (ROOT / "package/KernelSupport.c").read_text(encoding="utf-8")
+        # No sysctl handler or function in KernelSupport.c may allocate >= 1024 B char buffers on the 16 KiB arm64 kernel stack.
+        large_stack = re.findall(r"^\s+char\s+\w+\s*\[\s*(\d+)\s*\]\s*;", ks, re.M)
+        offenders = [int(n) for n in large_stack if int(n) >= 1024]
+        self.assertEqual(offenders, [], f"Found large stack buffers in KernelSupport.c: {offenders}")
+        self.assertIn("pad_sysctl_heap_report(", ks)
+        self.assertIn("pad_sysctl_heap_report_enodev(", ks)
+        # Verify pad_sleep_trace_status & pad_wifi_status allocate via kalloc_data / kfree_data.
+        trace_fn = ks[ks.index("pad_sleep_trace_status SYSCTL_HANDLER_ARGS"):ks.index("SYSCTL_PROC(_hw, OID_AUTO, opd2404_sleep_trace,")]
+        self.assertIn("kalloc_data(capacity, Z_WAITOK | Z_ZERO)", trace_fn)
+        self.assertIn("kfree_data(text, capacity)", trace_fn)
+        if CC:
+            start = ks.index("static int\npad_sysctl_heap_report(")
+            end = ks.index("\nstatic int\npad_cover_wireless", start)
+            helpers = ks[start:end]
+            harness = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#define Z_WAITOK 0
+#define Z_ZERO 1
+static size_t test_strlcpy(char *dst, const char *src, size_t cap) {
+    const size_t len = strlen(src);
+    if (cap) {
+        const size_t copy = len < cap - 1 ? len : cap - 1;
+        memcpy(dst, src, copy);
+        dst[copy] = '\0';
+    }
+    return len;
+}
+#undef strlcpy
+#define strlcpy test_strlcpy
+struct sysctl_req { char out[64]; size_t out_len; };
+static int g_allocs = 0, g_frees = 0, g_fail_alloc = 0;
+static void *kalloc_data(size_t n, int flags) {
+    if (g_fail_alloc) return NULL;
+    g_allocs++;
+    return (flags & Z_ZERO) ? calloc(1, n) : malloc(n);
+}
+static void kfree_data(void *p, size_t n) { (void)n; g_frees++; free(p); }
+static int SYSCTL_OUT(struct sysctl_req *r, const void *p, size_t n) {
+    assert(n <= sizeof(r->out));
+    memcpy(r->out, p, n);
+    r->out_len = n;
+    return 0;
+}
+""" + helpers + r"""
+static unsigned fn_ok(char *b, size_t cap) { return (unsigned)strlcpy(b, "hello\n", cap); }
+static size_t fn_size_ok(char *b, size_t cap) { return strlcpy(b, "cam\n", cap); }
+static unsigned fn_empty(char *b, size_t cap) { (void)b; (void)cap; return 0u; }
+static unsigned fn_over(char *b, size_t cap) { memset(b, 'x', cap); return (unsigned)cap + 10u; }
+int main(void) {
+    struct sysctl_req r = {0};
+    assert(pad_sysctl_heap_report(&r, 32, fn_ok, "pending\n") == 0);
+    assert(strcmp(r.out, "hello\n") == 0);
+    assert(pad_sysctl_heap_report_size(&r, 32, fn_size_ok, "pending\n") == 0);
+    assert(strcmp(r.out, "cam\n") == 0);
+    assert(pad_sysctl_heap_report(&r, 32, fn_empty, "pending\n") == 0);
+    assert(strcmp(r.out, "pending\n") == 0);
+    assert(pad_sysctl_heap_report(&r, 32, NULL, "pending\n") == 0);
+    assert(strcmp(r.out, "pending\n") == 0);
+    assert(pad_sysctl_heap_report_enodev(&r, 32, NULL) == ENODEV);
+    assert(pad_sysctl_heap_report_enodev(&r, 16, fn_over) == 0);
+    assert(r.out_len == 16 && r.out[15] == '\0');
+    g_fail_alloc = 1;
+    assert(pad_sysctl_heap_report(&r, 32, fn_ok, "pending\n") == ENOMEM);
+    assert(g_allocs == g_frees);
+    return 0;
+}
+"""
+            with tempfile.TemporaryDirectory() as tmp:
+                exe = Path(tmp) / "ks_heap"
+                subprocess.run(
+                    [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                    input=harness, text=True, check=True,
+                )
+                subprocess.run([str(exe)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

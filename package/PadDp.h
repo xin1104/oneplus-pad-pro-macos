@@ -59,17 +59,33 @@ void opd2404_dp_dpu_stop(void);
 uint32_t opd2404_dp_dpu_frame_count(void);
 bool opd2404_dp_dpu_flush_pending(void);
 uint32_t opd2404_dp_max_pclk_khz(void);
+bool opd2404_dp_quiesce_audio(void);
+bool opd2404_dp_begin_modeset(uint32_t *outGen);
+void opd2404_dp_end_modeset(uint32_t gen);
 
 // DisplayPort external audio (DPTX0 SDP/ACR/AUDIO_CFG + CEA-861 EDID audio capability):
 bool opd2404_dp_audio_is_available(void);
 bool opd2404_dp_audio_edid_supported(void);
 bool opd2404_dp_audio_prepare(uint32_t channels);
-void opd2404_dp_audio_shutdown(void);
+bool opd2404_dp_audio_shutdown(void);
 void opd2404_dp_audio_set_force(bool force);
 
-// DisplayPort sink D0/D3 power control (DPCD 0x0600) & thread-safe WCD-USBSS audio switch:
+// DisplayPort sink D0/D3 power control (DPCD 0x0600), shutdown hook & thread-safe WCD-USBSS audio switch:
 bool opd2404_dp_set_sink_power(bool on);
+void opd2404_dp_system_shutdown(void);
 bool opd2404_wcd_usbss_set_audio(bool enable, bool reverse);
+
+// Verify DPCD 0x0202..0x0205 (LANE0_1_STATUS, LANE2_3_STATUS, LANE_ALIGN_STATUS_UPDATED, SINK_STATUS).
+static inline bool pad_dp_sink_link_locked(const uint8_t st[4], uint8_t lanes) {
+    if (!st || (lanes != 1u && lanes != 2u && lanes != 4u)) return false;
+    for (uint8_t i = 0; i < lanes; ++i) {
+        const uint8_t nibble = (st[i >> 1] >> ((i & 1u) ? 4u : 0u)) & 0x07u;
+        if (nibble != 0x07u) return false; // CR_DONE | CHANNEL_EQ_DONE | SYMBOL_LOCKED
+    }
+    if ((st[2] & 0x01u) == 0u) return false; // INTERLANE_ALIGN_DONE
+    if ((st[3] & 0x01u) == 0u) return false; // RECEIVE_PORT_0_STATUS (in-sync)
+    return true;
+}
 
 #ifdef __cplusplus
 }

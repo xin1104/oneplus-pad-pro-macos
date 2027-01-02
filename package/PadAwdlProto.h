@@ -731,10 +731,17 @@ inline uint32_t decapAwdlRaw80211Multi(const uint8_t *raw, uint32_t rawLen,
     // Case A: QoS A-MSDU (QoS Control bit 7 == 0x80)
     if (fsub == 8u && (raw[24] & 0x80u) != 0u) {
         uint32_t pos = hdrLen;
-        // Skip optional 2-byte HW QoS alignment padding if subframe header starts at +2
-        if (pos + 16u + 16u <= rawLen &&
-            memcmp(raw + pos + 14u, kAwdlLlcSnap, 8u) != 0 &&
-            memcmp(raw + pos + 16u, kAwdlLlcSnap, 8u) == 0) {
+        // Validate the complete first subframe at either offset. Prefer offset
+        // zero, including when the peer destination address begins with 00:00.
+        const auto startsSubframe = [](const uint8_t *p, uint32_t size) {
+            if (size < 14u + 16u) return false;
+            const uint32_t n = (uint32_t(p[12]) << 8) | p[13];
+            if (n < 16u || n > size - 14u) return false;
+            return !memcmp(p + 14u, kAwdlLlcSnap, 8u) ||
+                   hasRfc1042OuterSnap(p + 14u, n, nullptr);
+        };
+        if (!startsSubframe(raw + pos, rawLen - pos) &&
+            startsSubframe(raw + pos + 2u, rawLen - pos - 2u)) {
             pos += 2u;
             if (drops) drops->dataRxQosPad++;
         }

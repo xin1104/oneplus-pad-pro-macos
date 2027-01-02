@@ -219,16 +219,23 @@ def compose(device: Path, output: Path):
     net = net.replace(dhcp_log,
                       '  if (bl >= 240 && b[1] == 1 && b[2] == 6 && !memcmp(b + 28, gMac, 6)\n'
                       '      && b[236] == 99 && b[237] == 130 && b[238] == 83 && b[239] == 99\n'
-                      '      && ((out && sp == 68 && dp == 67 && b[0] == 1) || (!out && sp == 67 && dp == 68 && b[0] == 2)))\n'
+                      '      && ((out && sp == 68 && dp == 67 && b[0] == 1) || (!out && sp == 67 && dp == 68 && b[0] == 2))) {\n'
                       '    observe_dhcp(out, msg, (b[12] | b[13] | b[14] | b[15]) != 0,\n'
-                      '        uint32_t(b[4]) << 24 | uint32_t(b[5]) << 16 | uint32_t(b[6]) << 8 | b[7]);\n' + dhcp_log)
+                      '        uint32_t(b[4]) << 24 | uint32_t(b[5]) << 16 | uint32_t(b[6]) << 8 | b[7]);\n'
+                      '    if (!out && msg == 5 && opd2404_wifi_ipv4_addr_observed) opd2404_wifi_ipv4_addr_observed(b + 16);\n'
+                      '  }\n' + dhcp_log)
     sample = '  lastIn = stats.packets_in; lastFrames = gRxFrames;'
     if net.count(sample) != 1:
         raise ValueError("Review the en0 input accounting sample")
     net = net.replace(sample, sample + '\n  opd2404_wifi_input_progress(lastFrames, lastIn, !moving && offered && !stalled);')
+    ipv4_seen = '    seen = b[0] && b[0] != 127 && b[0] < 224 && !(b[0] == 169 && b[1] == 254);'
+    if net.count(ipv4_seen) != 1:
+        raise ValueError("Review has_ipv4_address() in WifiNet.cpp")
+    net = net.replace(ipv4_seen, ipv4_seen + '\n    if (seen && opd2404_wifi_ipv4_addr_observed) opd2404_wifi_ipv4_addr_observed(b);')
     net = ('#include <stdint.h>\n'
            'extern "C" void opd2404_wifi_request_observed(bool, bool, bool, int);\n'
            'extern "C" void opd2404_wifi_dhcp(bool, unsigned, bool, uint32_t);\n'
+           'extern "C" void opd2404_wifi_ipv4_addr_observed(const uint8_t *) __attribute__((weak_import));\n'
            'extern "C" void opd2404_wifi_input_progress(unsigned, uint64_t, bool);\n'
            'extern "C" void opd2404_wifi_country_get(unsigned, int);\n' +
            net.replace(dispatch, dispatch +

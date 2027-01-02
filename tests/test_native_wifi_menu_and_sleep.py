@@ -57,7 +57,9 @@ struct mock_hw {
     uint32_t perst[8];
     uint32_t bt_en_touches;
     bool stick_ltssm_l0;
-    struct mmio_op log[96];
+    bool strict_clock_gate;
+    bool block_cfg_gdsc_done;
+    struct mmio_op log[160];
     unsigned log_count;
 };
 
@@ -66,9 +68,21 @@ static uint32_t mock_read32(void *raw, int space, uint32_t off)
     struct mock_hw *hw = (struct mock_hw *)raw;
     const uint32_t idx = off / 4u;
     switch (space) {
-    case kOpdWifiMmioCfg:    return idx < 16 ? hw->cfg[idx] : 0xffffffffu;
-    case kOpdWifiMmioDbi:    return idx < 0x240 ? hw->dbi[idx] : 0xffffffffu;
-    case kOpdWifiMmioParf:   return idx < 0x100 ? hw->parf[idx] : 0xffffffffu;
+    case kOpdWifiMmioCfg:
+        if (hw->strict_clock_gate) {
+            assert((hw->gcc[OPD2404_WIFI_GCC_VOTE8_OFF / 4u] & OPD2404_WIFI_GCC_VOTE8_MASK) == OPD2404_WIFI_GCC_VOTE8_MASK);
+        }
+        return idx < 16 ? hw->cfg[idx] : 0xffffffffu;
+    case kOpdWifiMmioDbi:
+        if (hw->strict_clock_gate) {
+            assert((hw->gcc[OPD2404_WIFI_GCC_VOTE8_OFF / 4u] & OPD2404_WIFI_GCC_VOTE8_MASK) == OPD2404_WIFI_GCC_VOTE8_MASK);
+        }
+        return idx < 0x240 ? hw->dbi[idx] : 0xffffffffu;
+    case kOpdWifiMmioParf:
+        if (hw->strict_clock_gate) {
+            assert((hw->gcc[OPD2404_WIFI_GCC_VOTE8_OFF / 4u] & OPD2404_WIFI_GCC_VOTE8_MASK) == OPD2404_WIFI_GCC_VOTE8_MASK);
+        }
+        return idx < 0x100 ? hw->parf[idx] : 0xffffffffu;
     case kOpdWifiMmioGcc:    return idx < 0x1c000 ? hw->gcc[idx] : 0xffffffffu;
     case kOpdWifiMmioRef:    return idx < 0x80 ? hw->ref[idx] : 0xffffffffu;
     case kOpdWifiMmioWlanEn: return idx < 8 ? hw->wlan_en[idx] : 0xffffffffu;
@@ -81,7 +95,7 @@ static void mock_write32(void *raw, int space, uint32_t off, uint32_t val)
 {
     struct mock_hw *hw = (struct mock_hw *)raw;
     const uint32_t idx = off / 4u;
-    assert(hw->log_count < 96);
+    assert(hw->log_count < 160);
     hw->log[hw->log_count++] = (struct mmio_op){ 1, space, off, val };
     switch (space) {
     case kOpdWifiMmioCfg:    assert(idx < 16); hw->cfg[idx] = val; break;
@@ -98,9 +112,22 @@ static void mock_write32(void *raw, int space, uint32_t off, uint32_t val)
         break;
     case kOpdWifiMmioGcc:
         assert(idx < 0x1c000);
-        if ((off == OPD2404_WIFI_GCC_PCIE0_GDSC_OFF || off == OPD2404_WIFI_GCC_PHY_GDSC_OFF)
-            && (val & 1u)) val &= ~(1u << 31);
         hw->gcc[idx] = val;
+        if (off == OPD2404_WIFI_GCC_GDSC_VOTE_OFF ||
+            off == OPD2404_WIFI_GCC_PCIE0_GDSC_OFF ||
+            off == OPD2404_WIFI_GCC_PHY_GDSC_OFF) {
+            const uint32_t v = hw->gcc[OPD2404_WIFI_GCC_GDSC_VOTE_OFF / 4u];
+            if ((v & (1u << 0)) && (hw->gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] & 1u)) {
+                hw->gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] &= ~(1u << 31);
+                if (!hw->block_cfg_gdsc_done)
+                    hw->gcc[OPD2404_WIFI_GCC_PCIE0_CFG_GDSC / 4u] |= (1u << 15);
+            }
+            if ((v & (1u << 3)) && (hw->gcc[OPD2404_WIFI_GCC_PHY_GDSC_OFF / 4u] & 1u)) {
+                hw->gcc[OPD2404_WIFI_GCC_PHY_GDSC_OFF / 4u] &= ~(1u << 31);
+                if (!hw->block_cfg_gdsc_done)
+                    hw->gcc[OPD2404_WIFI_GCC_PHY_CFG_GDSC / 4u] |= (1u << 15);
+            }
+        }
         break;
     case kOpdWifiMmioRef:    assert(idx < 0x80); hw->ref[idx] = val; break;
     case kOpdWifiMmioWlanEn: assert(idx < 8); hw->wlan_en[idx] = val; break;
@@ -112,7 +139,7 @@ static void mock_write32(void *raw, int space, uint32_t off, uint32_t val)
 static void mock_sleep_ms(void *raw, uint32_t ms)
 {
     struct mock_hw *hw = (struct mock_hw *)raw;
-    assert(hw->log_count < 96);
+    assert(hw->log_count < 160);
     hw->log[hw->log_count++] = (struct mmio_op){ 2, -1, 0u, ms };
 }
 
@@ -241,6 +268,9 @@ static void test_pcie_suspend_and_pending_vs_verified_sessions(void)
     hw.parf[OPD2404_WIFI_PARF_LTSSM_OFF / 4u] = OPD2404_WIFI_PARF_LTSSM_EN;
     hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] = (1u << 31);
     hw.gcc[OPD2404_WIFI_GCC_PHY_GDSC_OFF / 4u] = (1u << 31);
+    const uint32_t unrelated_gdsc_vote = (1u << 1) | (1u << 5);
+    hw.gcc[OPD2404_WIFI_GCC_GDSC_VOTE_OFF / 4u] = unrelated_gdsc_vote;
+    hw.strict_clock_gate = true;
     const uint32_t unrelated_vote8 = 0x5500u;
     const uint32_t unrelated_vote0 = (1u << 3) | (1u << 9) | (1u << 28);
     hw.gcc[OPD2404_WIFI_GCC_VOTE8_OFF / 4u] = unrelated_vote8 | OPD2404_WIFI_GCC_VOTE8_MASK;
@@ -267,6 +297,7 @@ static void test_pcie_suspend_and_pending_vs_verified_sessions(void)
     assert((hw.ref[OPD2404_WIFI_TCSR_CLKREF_OFF / 4u] & 1u) == 0u);
     assert((hw.gcc[OPD2404_WIFI_GCC_PHY_GDSC_OFF / 4u] & 1u) == 1u);
     assert((hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] & 1u) == 1u);
+    assert(hw.gcc[OPD2404_WIFI_GCC_GDSC_VOTE_OFF / 4u] == (unrelated_gdsc_vote | OPD2404_WIFI_GCC_GDSC_VOTE_MASK));
 
     int idx_ltssm = -1, idx_perst = -1, idx_delay = -1, idx_wlan = -1, idx_gdsc = -1;
     for (unsigned i = 0; i < hw.log_count; ++i) {
@@ -280,11 +311,24 @@ static void test_pcie_suspend_and_pending_vs_verified_sessions(void)
     assert(idx_ltssm >= 0 && idx_perst > idx_ltssm && idx_delay > idx_perst &&
            idx_wlan > idx_delay && idx_gdsc > idx_wlan);
 
+    /* Re-entry after clocks are already gated (even if Core PWR_ON is still latched): NEVER touch CFG/DBI/PARF */
+    hw.log_count = 0;
+    hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] = (1u << 31);
+    hw.gcc[OPD2404_WIFI_GCC_VOTE8_OFF / 4u] = unrelated_vote8;
+    assert(opd2404_wifi_pci_suspend_sequence(&ops, &hw, false));
+    for (unsigned i = 0; i < hw.log_count; ++i) {
+        assert(hw.log[i].space != kOpdWifiMmioCfg &&
+               hw.log[i].space != kOpdWifiMmioDbi &&
+               hw.log[i].space != kOpdWifiMmioParf);
+    }
+
     /* Fault reporting: if LTSSM fails to exit L0, suspend reports false while still pulling pins low */
     memset(&hw, 0, sizeof(hw));
     hw.stick_ltssm_l0 = true;
     hw.dbi[OPD2404_WIFI_DBI_PORT_DEBUG0_OFF / 4u] = 0x11u;
     hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] = (1u << 31);
+    hw.gcc[OPD2404_WIFI_GCC_VOTE0_OFF / 4u] = OPD2404_WIFI_GCC_VOTE0_MASK;
+    hw.gcc[OPD2404_WIFI_GCC_VOTE8_OFF / 4u] = OPD2404_WIFI_GCC_VOTE8_MASK;
     hw.wlan_en[1] = OPD2404_WIFI_GPIO_OUT_HIGH;
     hw.perst[1] = OPD2404_WIFI_GPIO_OUT_HIGH;
     assert(!opd2404_wifi_pci_suspend_sequence(&ops, &hw, false));
@@ -298,6 +342,8 @@ static void test_pcie_suspend_and_pending_vs_verified_sessions(void)
     hw.dbi[OPD2404_WIFI_DBI_PORT_DEBUG0_OFF / 4u] = 0x00u;
     hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] = (1u << 31);
     hw.gcc[OPD2404_WIFI_GCC_PHY_GDSC_OFF / 4u] = (1u << 31);
+    hw.gcc[OPD2404_WIFI_GCC_VOTE0_OFF / 4u] = OPD2404_WIFI_GCC_VOTE0_MASK;
+    hw.gcc[OPD2404_WIFI_GCC_VOTE8_OFF / 4u] = OPD2404_WIFI_GCC_VOTE8_MASK;
     hw.wlan_en[1] = OPD2404_WIFI_GPIO_OUT_HIGH;
     hw.perst[1] = OPD2404_WIFI_GPIO_OUT_HIGH;
     assert(!opd2404_wifi_pci_suspend_sequence(&ops, &hw, true));
@@ -307,6 +353,29 @@ static void test_pcie_suspend_and_pending_vs_verified_sessions(void)
     for (unsigned i = 0; i < hw.log_count; ++i) {
         assert(hw.log[i].space != kOpdWifiMmioCfg);
     }
+
+    /* Missing VOTE0 (NoC interconnect clocks) must also block CFG/DBI/PARF MMIO */
+    memset(&hw, 0, sizeof(hw));
+    hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] = (1u << 31);
+    hw.gcc[OPD2404_WIFI_GCC_PHY_GDSC_OFF / 4u] = (1u << 31);
+    hw.gcc[OPD2404_WIFI_GCC_VOTE8_OFF / 4u] = OPD2404_WIFI_GCC_VOTE8_MASK;
+    hw.gcc[OPD2404_WIFI_GCC_VOTE0_OFF / 4u] = 0u;
+    assert(!opd2404_wifi_pcie_mmio_ready(&ops, &hw));
+    assert(opd2404_wifi_pci_suspend_sequence(&ops, &hw, false));
+    for (unsigned i = 0; i < hw.log_count; ++i) {
+        assert(hw.log[i].space != kOpdWifiMmioCfg &&
+               hw.log[i].space != kOpdWifiMmioDbi &&
+               hw.log[i].space != kOpdWifiMmioParf);
+    }
+
+    /* POLL_CFG_GDSCR contract: PWR_ON==0 without CFG bit 15 (or CFG==0xffffffff) must NOT confirm collapse */
+    memset(&hw, 0, sizeof(hw));
+    hw.block_cfg_gdsc_done = true;
+    hw.gcc[OPD2404_WIFI_GCC_PCIE0_GDSC_OFF / 4u] = 1u; /* PWR_ON=0, SW_COLLAPSE=1 */
+    hw.gcc[OPD2404_WIFI_GCC_PHY_GDSC_OFF / 4u] = 1u;
+    hw.gcc[OPD2404_WIFI_GCC_PCIE0_CFG_GDSC / 4u] = 0xffffffffu;
+    hw.gcc[OPD2404_WIFI_GCC_PHY_CFG_GDSC / 4u] = 0u;
+    assert(!opd2404_wifi_pci_suspend_sequence(&ops, &hw, false));
 
     /* Pending vs verified session semantics: A -> B fails => A stays preserved! */
     struct opd2404_wifi_saved_session verified, pending;
@@ -641,6 +710,23 @@ BSS 11:22:33:44:55:77(on wlan0)
             (pkg / wifi_svc.BINARY).write_bytes(b"corrupted")
             with self.assertRaises(ValueError):
                 stage.stage_wifi_service_into_addon({}, [], pkg, required=True)
+
+    def test_msi_suspend_masks_spi_first_and_respects_clock_gate(self):
+        runtime = (ROOT / "package/PadWifiRuntime.cpp").read_text(encoding="utf-8")
+        drain_start = runtime.index("bool msiMaskAndDrainDbi(")
+        drain_end = runtime.index("\n}\n", drain_start) + 3
+        drain_fn = runtime[drain_start:drain_end]
+        # SPI mask, gMsiMasked fence, and in-flight drain timeout check must precede any DBI write,
+        # and DBI write must check clock gate.
+        self.assertLess(drain_fn.index("gMsiMasked"), drain_fn.index("gMsiDbi[kMsiEnable0"))
+        self.assertLess(drain_fn.index("armcpu_spi_mask"), drain_fn.index("gMsiDbi[kMsiEnable0"))
+        self.assertLess(drain_fn.index("gMsiInFlight"), drain_fn.index("gMsiDbi[kMsiEnable0"))
+        self.assertIn("opd2404_wifi_pcie_mmio_active", drain_fn)
+        susp_start = runtime.index("bool msiSuspendAndMask()")
+        susp_end = runtime.index("\n}\n", susp_start) + 3
+        self.assertIn("msiMaskAndDrainDbi(", runtime[susp_start:susp_end])
+        power = (ROOT / "package/PadWifiPower.inc").read_text(encoding="utf-8")
+        self.assertIn('extern "C" bool opd2404_wifi_pcie_mmio_active(void)', power)
 
 
 if __name__ == "__main__":

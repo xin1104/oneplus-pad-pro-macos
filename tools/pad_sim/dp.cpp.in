@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Deterministic Mac harness. The driver owns the waits, ACKs, queue and restart.
+#include <cassert>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include "PadAudioReach.h"
+#include "PadAudio.h"
+#include "PadDp.h"
+// @REGS@
+// @CONSTANTS@
+struct Lock { bool held = false; } dpLock, audioLock;
+void IOLockLock(Lock *l) { assert(!l->held); l->held = true; }
+void IOLockUnlock(Lock *l) { assert(l->held); l->held = false; }
+void IOLockWakeup(Lock *l, void *, bool) { assert(l->held); }
+void IOLockSleepDeadline(Lock *, void *, uint64_t, int);
+using thread_t = int;
+constexpr int THREAD_NULL=0, THREAD_UNINT=0, kMillisecondScale=1;
+uint64_t ticks = 1;
+int tid = 1;
+int current_thread() { return tid; }
+uint64_t mach_absolute_time() { return ticks; }
+uint64_t nowMs() { return ticks; }
+void clock_interval_to_deadline(unsigned ms, int, uint64_t *d) { *d=ticks+ms; }
+void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *d) { *d=ns/1000000; }
+bool sleeping, dspActive, stuckCfg, swapCable, missWake;
+bool opd2404_system_sleep_in_progress() { return sleeping; }
+bool opd2404_usb_port_ready() { return true; }
+struct {
+    Lock *lock = &dpLock;
+    bool mapped=true, linkClkOn=true, mainlinkReady=true, trained=true, dpcdOk=true, sinkChanged=false;
+    bool activeModeValid=true, audioEnabled=false, audioChanging=false;
+    bool modeSwitchActive=false, modeSwitchAudioHeld=false;
+    uint32_t modeSwitchGen=0;
+    bool audioEdidSupported=true, audioForce=false, dpuActive=true, dpuRestarting=false;
+    uint32_t readySnap=3;
+    void syncReadySnap() {
+        const uint32_t r = (trained && !sinkChanged && activeModeValid) ? 1u : 0u;
+        const uint32_t a = (trained && dpuActive) ? 2u : 0u;
+        __atomic_store_n(&readySnap, r | a, __ATOMIC_RELEASE);
+    }
+    void setTrained(bool v) { __atomic_store_n(&trained, v, __ATOMIC_RELEASE); syncReadySnap(); }
+    void setSinkChanged(bool v) { __atomic_store_n(&sinkChanged, v, __ATOMIC_RELEASE); syncReadySnap(); }
+    void setActiveModeValid(bool v) { __atomic_store_n(&activeModeValid, v, __ATOMIC_RELEASE); syncReadySnap(); }
+    void setDpuActive(bool v) { __atomic_store_n(&dpuActive, v, __ATOMIC_RELEASE); syncReadySnap(); }
+    unsigned altCount=0, linkRateKhz=540000, linkLanes=4, audioChannels=2, audioPrepares=0, audioShutdowns=0;
+    struct { uintptr_t va=1; } dpLink;
+} gDp;
+uint32_t regs[0x400]{};
+int conflicts, pushes;
+void barrier() {}
+void IODelay(int) {}
+uint32_t rd32(uintptr_t, unsigned off) {
+    assert(dpLock.held && gDp.linkClkOn && off < sizeof(regs));
+    return regs[off/4];
+}
+void wr32(uintptr_t, unsigned off, unsigned v) {
+    assert(dpLock.held && gDp.linkClkOn && off < sizeof(regs));
+    if (off == kDpStateCtrl && v == 256) {
+        ++pushes;
+        conflicts += dspActive || (regs[kDpAudioCfg/4] & 1);
+    }
+    if (!stuckCfg || off != kDpAudioCfg) regs[off/4] = v;
+}
+// @AUDIO@
+bool streamAllowed(const PadDpTiming &) { return opd2404_dp_is_ready(); }
+bool modeFitsBudget(const PadDpTiming &, uint32_t, uint32_t) { return true; }
+bool ensureMapped() { return true; }
+bool dpDpuEnsureMapped() { return true; }
+void dpDpuStopLocked() { assert(!dspActive && !gDp.audioEnabled); }
+// @CHANGE@
+constexpr unsigned kPort=0x2001, GPR_MAX_PACKET=128, GPR_OP_BASIC_RESULT=5;
+constexpr unsigned kPeriodFrames=480, kOutChannels=2, kRingFrames=65536, kInFlight=4, kKeepMs=5000;
+constexpr unsigned kDpSlots=16, kDpSlotStride=4096, kDpBytes=1920, kDpOffset=0x30000;
+constexpr unsigned PAD_AUDIO_OUT_READ_LAG_INIT=1440;
+enum { PadAudioClkSpeaker, PadAudioClkDp, PadAudioClkHph, PadAudioClkMic, PadAudioClkCount };
+enum { ShengAudioOutputRunning=1, ShengAudioInputRunning=2, PadAudioDpRunning=64, PadAudioHphRunning=512 };
+struct Control { unsigned state; uint64_t anchor_host, hph_out_written, in_anchor_host, dp_out_frames, dp_out_written_host, dp_out_written, dp_out_late; } ctl{};
+alignas(16) uint8_t dma[kDpOffset+kDpSlots*kDpSlotStride]{};
+alignas(4) int16_t ring[2*kRingFrames]{};
+struct {
+    Lock *lock=&audioLock;
+    // @STATE@
+    uint32_t want=PadAudioDpRunning, serving=1, token=100, handle=8, ringCount=0;
+    unsigned capInFlight=0, hphInFlight=0, capStops=0, hphStops=0, stops=0;
+    uint64_t stopAsked=0, hphStopAsked=0, dspAddr=0x123400000ull;
+    bool running=false, capturing=false, hphRunning=false;
+    int lastStatus=0;
+    uint8_t *bufferVa=dma;
+    int16_t *dpOut=ring;
+    Control *dpCtl=&::ctl, *hphCtl=&::ctl, *ctl=&::ctl, *clk=nullptr;
+    struct { unsigned in_gain_primed; } dsp;
+} gAudio;
+void cacheClean(void *, unsigned) {}
+void noteWriteDonePacing(unsigned, uint64_t) {}
+void onOutputDmaTick(unsigned, uint64_t, uint64_t) {}
+void resetOutStreamSync(unsigned, bool) {}
+void latchOutput(decltype(gAudio.outSync[0]), int16_t *, uint64_t) {}
+uint64_t framesSinceAt(uint64_t, uint64_t) { return 0; }
+void opd2404_adsp_audio_set_active(bool) {}
+bool ampOk=true;
+bool powerDownAmps() { return ampOk; }
+bool setHphCodecPower(bool) { return true; }
+void clearSpeakerQueue() {}
+void refreshHphAvailability() {}
+void refreshDpAvailability() {}
+void serviceSpeakerOutput() {}
+void startOutput() { assert(false); }
+void startInput() { assert(false); }
+void startHphOutput() { assert(false); }
+void handleAnswer(const PadArAnswer &, uint64_t);
+unsigned delayMs, failGraph, failStart, sg, op, commandToken, stops, lastWrite;
+bool failSend, staleAck;
+uint32_t pad_ar_graph_command(uint8_t *, uint32_t, uint32_t, uint32_t token, uint32_t opcode, uint32_t graph) {
+    assert(!audioLock.held && !dpLock.held);
+    sg=graph; op=opcode; commandToken=token;
+    return 1;
+}
+uint32_t pad_ar_dp_write(uint8_t *, uint32_t, uint32_t, uint32_t token, uint64_t address,
+                         uint32_t handle, uint32_t bytes) {
+    assert(bytes==kDpBytes && handle==gAudio.handle && token>lastWrite);
+    auto slot=(address-gAudio.dspAddr-kDpOffset)/kDpSlotStride;
+    assert(slot<kDpSlots && !gAudio.dpPending[slot]);
+    lastWrite=token;
+    return 2;
+}
+bool sendPacket(const uint8_t *, unsigned length) { return length!=2 || !failSend; }
+struct EndPoll {};
+bool nextAnswer(PadArAnswer &a, uint32_t ms, uint64_t *, bool serve=false) {
+    if (serve) throw EndPoll{};
+    assert(!dpLock.held && !audioLock.held);
+    a={GPR_OP_BASIC_RESULT,commandToken,PAD_AR_APM_IID,op,0};
+    if (staleAck) { --a.token; ticks+=ms; return true; }
+    if (op==PAD_AR_OP_GRAPH_START) {
+        if (sg==failStart) a.status=7;
+        else if (sg==PAD_AR_SG_DP_DEV) dspActive=true;
+    }
+    if (op==PAD_AR_OP_GRAPH_STOP) {
+        ++stops;
+        if (sg==failGraph) a.status=9;
+        else if (sg==PAD_AR_SG_DP_DEV) { ticks+=delayMs; dspActive=false; lastWrite=0; }
+    }
+    return true;
+}
+// @GRAPH@
+// @ANSWER@
+// @QUIET@
+
+// Run exactly one iteration of the real service loop at each scheduled wake.
+void poll() {
+    int saved=tid;
+    tid=gAudio.worker;
+    try { serveLoop(0); } catch (EndPoll &) {}
+    tid=saved;
+}
+void IOLockSleepDeadline(Lock *l, void *, uint64_t deadline, int) {
+    assert(l==&audioLock && !dpLock.held && tid!=gAudio.worker);
+    IOLockUnlock(l);
+    if (missWake) ticks=deadline;
+    else {
+        if (swapCable) ++gDp.altCount;
+        poll();
+    }
+    IOLockLock(l);
+}
+bool change() {
+    PadDpTiming m{}; m.hActive=1920; m.vActive=1080;
+    IOLockLock(&dpLock);
+    bool ok=dpDpuStartLocked(m,0,7680,false);
+    IOLockUnlock(&dpLock);
+    return ok;
+}
+PadArAnswer done(unsigned slot, unsigned token, unsigned status=0) {
+    PadArAnswer a{PAD_AR_OP_WRITE_DONE,token,PAD_AR_IID_DP_SHMEM,0,status,gAudio.handle};
+    a.address=gAudio.dspAddr+kDpOffset+slot*kDpSlotStride;
+    return a;
+}
+int main() {
+    gAudio.worker=2;
+    gAudio.dpReady=true;
+    // Same seven wire IDs as the pre-fix probe. Enable automatic refill.
+    gAudio.dpToken=99;
+    poll();
+    assert(gAudio.dpInFlight==4);
+    for (unsigned token : {0,100,100,900,102,101,103}) {
+        handleAnswer(done(token>=100 && token<=103 ? token-100 : 0,token),ticks);
+    }
+    auto completed=gAudio.dpDone;
+    assert(gAudio.dpInFlight==4);
+    auto stale=done(0,100);
+    auto bad=done(4,104);
+    bad.handle++;
+    handleAnswer(bad,ticks);
+    bad=done(4,104); ++bad.address;
+    handleAnswer(bad,ticks);
+    handleAnswer(done(5,104),ticks);
+    assert(gAudio.dpPending[4]==104);
+    // Hold slot 4 until the ring wraps. No write to a DSP-owned slot.
+    dma[kDpOffset+4*kDpSlotStride]=0x55;
+    for (unsigned id=105; id<120; ++id)
+        handleAnswer(done((id-100)%16,id),ticks);
+    assert(gAudio.dpPending[4]==104 && dma[kDpOffset+4*kDpSlotStride]==0x55);
+    assert(gAudio.dpInFlight==1);
+    handleAnswer(done(4,104),ticks);
+    assert(gAudio.dpInFlight==4 && gAudio.dpPending[4]==120);
+    handleAnswer(done(4,120,7),ticks);
+    assert(gAudio.dpFault && gAudio.dpInFlight==3);
+    handleAnswer(done(5,121),ticks);
+    assert(gAudio.dpInFlight==3);
+    poll();
+    assert(!gAudio.dpFault && gAudio.dpInFlight==4);
+    auto first=gAudio.dpPending[0];
+    handleAnswer(stale,ticks);
+    assert(gAudio.dpPending[0]==first);
+    ticks+=500; poll();
+    assert(gAudio.dpPending[0]!=first && gAudio.dpInFlight==4);
+    auto reconnected=gAudio.dpPending[0];
+    handleAnswer(done(0,first),ticks);
+    assert(gAudio.dpPending[0]==reconnected);
+    assert(stopDpOutput());
+    failSend=true; poll();
+    assert(!gAudio.dpInFlight);
+    failSend=false; poll();
+    assert(gAudio.dpInFlight==4);
+    int refused=0;
+    for (auto rate : {162000u,270000u,540000u,810000u})
+    for (auto lanes : {1u,2u,4u}) for (auto channels : {2u,8u}) {
+        gDp.linkRateKhz=rate;
+        gDp.linkLanes=lanes;
+        for (int ack : {0,450,501}) for (int i=0; i<10; ++i) {
+            // The production HAL emits stereo. Exercise both register layouts.
+            assert(opd2404_dp_audio_prepare(channels));
+            assert(gDp.audioChannels==channels && dspActive);
+            delayMs=ack;
+            if (!change()) ++refused;
+            assert(!gDp.audioChanging && !gAudio.quietMask);
+            gDp.mainlinkReady=false;
+            poll(); assert(!gAudio.dpRunning);
+            gDp.mainlinkReady=true; gDp.setSinkChanged(true);
+            poll(); assert(!gAudio.dpRunning);
+            gDp.setSinkChanged(false); poll();
+            assert(gAudio.dpRunning && dspActive && gAudio.dpInFlight==4);
+        }
+    }
+    delayMs=0;
+    unsigned owner=gAudio.dpPending[0];
+    failGraph=PAD_AR_SG_DP_PLAY;
+    assert(!change() && gDp.audioEnabled && gAudio.dpStop==1 && gAudio.dpPending[0]==owner);
+    handleAnswer(done(0,owner),ticks);
+    assert(gAudio.dpPending[0]==owner);
+    failGraph=0;
+    auto before=stops;
+    poll(); assert(stops==before+1 && gAudio.dpPending[0]!=owner);
+    staleAck=true;
+    assert(!change() && gAudio.dpStop==3 && gDp.audioEnabled);
+    staleAck=false; poll();
+    stuckCfg=true; assert(!change() && gDp.audioEnabled);
+    stuckCfg=false; poll();
+    missWake=true; assert(!change() && gAudio.dpRunning);
+    missWake=false; swapCable=true; assert(!change());
+    swapCable=false; poll();
+    assert(stopDpOutput());
+    failStart=PAD_AR_SG_DP_PLAY;
+    poll(); assert(!gAudio.dpRunning && !gAudio.dpStop && !dspActive);
+    failStart=0; poll();
+    tid=gAudio.worker; assert(!opd2404_audio_system_sleep(true) && !change()); tid=1;
+    sleeping=true;
+    gAudio.speakerStop=gAudio.micStop=gAudio.hphStop=3;
+    gAudio.running=gAudio.capturing=gAudio.hphRunning=gAudio.ampsLive=gAudio.hphLive=true;
+    failGraph=PAD_AR_SG_SPEAKER;
+    assert(!opd2404_audio_system_sleep(true) && gAudio.speakerStop==2);
+    auto tdmVeto = gAudio.speakerStop==2 && gAudio.stops==0;
+    assert(!gAudio.dpRunning && !gAudio.hphRunning && !gAudio.capturing);
+    assert(opd2404_audio_system_sleep(false));
+    failGraph=0;
+    assert(opd2404_audio_system_sleep(true) && !gAudio.speakerStop);
+    before=stops;
+    assert(opd2404_audio_system_sleep(true) && stops==before);
+    assert(opd2404_audio_system_sleep(false));
+    gAudio.ampsLive=true; ampOk=false;
+    assert(!opd2404_audio_system_sleep(true) && gAudio.ampsLive);
+    assert(opd2404_audio_system_sleep(false));
+    ampOk=true;
+    assert(opd2404_audio_system_sleep(true) && !gAudio.ampsLive);
+    poll(); assert(!gAudio.dpRunning && !change());
+    assert(opd2404_audio_system_sleep(false) && opd2404_audio_system_sleep(false));
+    poll(); assert(!gAudio.dpRunning);
+    sleeping=false; poll(); assert(gAudio.dpRunning);
+    assert(stopDpOutput());
+    gAudio.dpToken=UINT32_MAX-1;
+    poll(); assert(gAudio.dpInFlight==1 && gAudio.dpPending[0]==UINT32_MAX);
+    handleAnswer(done(0,UINT32_MAX),ticks);
+    poll(); assert(gAudio.dpRunning && gAudio.dpInFlight==4 && gAudio.dpPending[0]==1);
+    assert(stopDpOutput());
+    printf("idle_active=%d switched=%d timeout_veto=%d done_events=7 accepted=%llu tdm_veto=%d\n",
+           conflicts,pushes,refused,(unsigned long long)completed,tdmVeto);
+}

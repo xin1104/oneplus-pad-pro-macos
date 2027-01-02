@@ -26,13 +26,13 @@ PATCH_SHA = "c28d555ddbb49c5a371d71498d62777a4d6a7b73aa77452d3242d51d075d8da7"
 BUNDLE = "NativeAdrenoMetal.bundle"
 
 
-def tool_environment():
+def tool_environment(*, multiarch="x86_64-linux-gnu"):
     llvm = WORK / "llvm-apt/sysroot/usr"
-    sdk = WORK / "sdk-extract/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk"
-    return dict(os.environ, PAD_METAL_SDK=str(sdk), PAD_METAL_BIN=str(WORK/"bin"),
+    sdk = os.environ.get("PAD_METAL_SDK") or str(WORK / "sdk-extract/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk")
+    return dict(os.environ, PAD_METAL_SDK=sdk, PAD_METAL_BIN=str(WORK/"bin"),
                 PAD_METAL_LLVM=str(llvm/"lib/llvm-24/bin"),
                 PATH=f"{WORK}/bin:{WORK}/shader-tools/usr/bin:{os.environ['PATH']}",
-                LD_LIBRARY_PATH=f"{llvm}/lib/x86_64-linux-gnu:{llvm}/lib/llvm-24/lib:{WORK}/shader-tools/usr/lib/x86_64-linux-gnu")
+                LD_LIBRARY_PATH=f"{llvm}/lib/{multiarch}:{llvm}/lib/llvm-24/lib:{WORK}/shader-tools/usr/lib/{multiarch}")
 
 
 def build_turnip(env, stage=STAGE, patches=((PATCH, PATCH_SHA),), drivers=BASE / "drivers"):

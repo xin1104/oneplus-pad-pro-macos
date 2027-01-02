@@ -124,7 +124,7 @@
    const volatile u8 *m = nw_board->bar; u32 bhi = readl(m + 0x28);
    if (bhi >= nw_board->bar_len) bhi = 0x100;
    lx_log(3, "rddm: mhistatus %08x mhictrl %08x ee %08x bhi-status %08x err %08x dbg %08x %08x %08x",
-@@ -231,15 +240,32 @@
+@@ -231,15 +240,38 @@
      lx_irq_raise(nw_board->irq_base + bit);
    }
  }
@@ -144,6 +144,12 @@
 +  return test_bit(ATH12K_FLAG_RECOVERY, &ath12k_ah_to_ar(ah, 0)->ab->dev_flags) ||
 +         ah->state == ATH12K_HW_STATE_RESTARTING || ah->state == ATH12K_HW_STATE_RESTARTED;
 +}
++/* Also hold control-plane requests during initial bringup (before g_hw/primary
++ * are registered) so a supplicant connecting mid-wake waits for INFO instead of
++ * getting NW_CONTROL_NOT_READY and hitting launchd's 1 s ThrottleInterval. */
++static bool driver_control_held(void) {
++  return !g_hw || driver_restarting();
++}
 +/* How often the firmware was started again after a crash; restarting: one is under way. */
 +unsigned nw_wifi_restarts(bool *restarting) {
 +  *restarting = driver_restarting();
@@ -154,11 +160,11 @@
    nw_wifi_buffer_pool_configure(1024 * 1024);
    lx_root_init(); lx_log_tap = log_tap; nw_qrtr_init();
    int r = nw_mainline_init(); if (r) goto fail;
-+  nw_wifi_hold_while(driver_restarting);
++  nw_wifi_hold_while(driver_control_held);
    r = lx_init_cfg80211_init(); if (r) goto fail;
    cfg_started = true;
    r = lx_init_ieee80211_init(); if (r) goto fail;
-@@ -285,7 +311,25 @@
+@@ -285,7 +317,26 @@
  /* Returns nonzero while traffic moves (frames arrived or frames wait to be sent): the board then calls again at once instead of sleeping.
   * lx_pump's own result is no guide, every handler is offered a look on each call. */
  int nw_wifi_step(void) {
@@ -172,6 +178,7 @@
 +    wmi_stuck_rearm_at = 0;
 +    /* The first resumed mainline pass must check PS against the new firmware. */
 +    opd2404_wifi_ps_reset();
++    nw_wifi_control_poll();
 +  }
 +  nw_mainline_run();
 +  if (nw_wifi_held()) { was_held = true; wmi_stuck_rearm_at = 0; return lx_next_wait_ms(1000) == 0; }
@@ -185,7 +192,7 @@
    static u64 next_signal;
    if (g_hw && lx_now_ms() >= next_signal) {
      next_signal = lx_now_ms() + 1000;
-@@ -296,6 +340,8 @@
+@@ -296,6 +347,8 @@
    return moved || nw_mainline_pending() || nw_wifi_control_pending() || lx_next_wait_ms(1000) == 0; }
  void nw_wifi_stop(void) {
    nw_mainline_shutdown(); nw_wifi_control_shutdown();

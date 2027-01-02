@@ -65,6 +65,8 @@ _UPDATE_BUNDLE_FILES = (
     "scripts/pad_device_identity.py",
     "scripts/prelink_pad_kernel.py",
     "scripts/stage_pad_dualmode.py",
+    "toolchain/__init__.py",
+    "toolchain/macho_signature.py",
     "tools/__init__.py",
     "tools/apple_aea.py",
     "tools/boot_hook.py",

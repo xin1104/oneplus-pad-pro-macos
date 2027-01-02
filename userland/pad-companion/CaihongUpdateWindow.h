@@ -261,7 +261,7 @@ static const CGFloat kUpdateWinH = 500.0;
         _bgView = [[NSVisualEffectView alloc] initWithFrame:NSMakeRect(0.0, 0.0, kUpdateWinW, kUpdateWinH)];
         _bgView.material = NSVisualEffectMaterialPopover;
         _bgView.blendingMode = NSVisualEffectBlendingModeBehindWindow;
-        _bgView.state = NSVisualEffectStateActive;
+        _bgView.state = NSVisualEffectStateFollowsWindowActiveState;
         _bgView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
         _body = [[CaihongFlippedView alloc] initWithFrame:_bgView.bounds];

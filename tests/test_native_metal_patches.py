@@ -51,6 +51,29 @@ class PatchPipeline(unittest.TestCase):
         self.patches = self.root / "patches"
         self.patches.mkdir()
 
+    def test_linux_arm64_and_default_x86_tool_paths(self):
+        for triplet in ("aarch64-linux-gnu", "x86_64-linux-gnu"):
+            with self.subTest(triplet=triplet), patch.object(metal, "linux_multiarch", return_value=triplet):
+                env = metal.r3_environment()
+                self.assertTrue(env["PAD_METAL_SDK"].endswith("/MacOSX27.2.sdk"))
+                self.assertEqual(Path(env["LD_LIBRARY_PATH"].split(":")[0]),
+                                 metal.WORK / "llvm-apt/sysroot/usr/lib" / triplet)
+                self.assertEqual(env["PAD_METAL_LIBDIR"], env["LD_LIBRARY_PATH"].split(":")[0])
+
+    def test_explicit_sdk_is_validated_and_recorded(self):
+        sdk = self.root / "MacOSX27.3.sdk"
+        with self.assertRaises(FileNotFoundError):
+            metal.r3_environment(sdk)
+        with patch.dict(os.environ, {"PAD_METAL_SDK": str(sdk)}):
+            with self.assertRaises(FileNotFoundError):
+                metal.r3_environment()
+        for name in ("SDKSettings.json", "System/Library/PrivateFrameworks/IOGPU.framework/IOGPU.tbd"):
+            (sdk / name).parent.mkdir(parents=True, exist_ok=True)
+            (sdk / name).touch()
+        self.assertEqual(metal.r3_environment(sdk)["PAD_METAL_SDK"], str(sdk.resolve()))
+        with patch.dict(os.environ, {"PAD_METAL_SDK": str(sdk)}):
+            self.assertEqual(metal.r3_environment()["PAD_METAL_SDK"], str(sdk.resolve()))
+
     def test_inventory_and_format(self):
         stack = metal.list_native_metal_patches()
         self.assertEqual(tuple(p.name for p in stack), PATCHES)
@@ -221,7 +244,7 @@ class NativeMetal(unittest.TestCase):
         self.assertIn("scan_consts(fn.local_constants)", air)
         self.assertEqual(air.count("+ir3quirks+f16subnorm+mesa-"), 8)
 
-    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("clang++"), "Linux clang++ required")
+    @unittest.skipUnless(sys.platform in ("linux", "darwin") and shutil.which("clang++"), "Linux or macOS clang++ required")
     def test_real_vfd_packets(self):
         # Use the driver's format classifiers and actual PM4 writer. The stub
         # supplies the Metal type constants normally provided by the macOS SDK.
@@ -284,7 +307,8 @@ int main() {
         pm4 = self.tree / "cpp/pm4-a740"
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "fetch"
-            subprocess.run(["clang++", "-std=c++20", "-ffunction-sections", "-Wl,--gc-sections",
+            subprocess.run(["clang++", "-std=c++20", "-ffunction-sections",
+                            "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
                             "-I", self.tree / "schema/include", "-I", pm4 / "include",
                             "-isystem", pm4 / "third_party/mesa-registers/generated",
                             pm4 / "src/ib_writer.cpp", pm4 / "src/sysmem_3d.cpp",

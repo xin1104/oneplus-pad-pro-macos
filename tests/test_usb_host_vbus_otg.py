@@ -356,7 +356,8 @@ int main() {
         self.assertTrue(fmt.endswith(" sec=%u polls=%u iman1=0x%x iman2=0x%x\n"))
         support = (ROOT / "package/KernelSupport.c").read_text(encoding="utf-8")
         handler = part(support, "pad_usb_status SYSCTL_HANDLER_ARGS", "SYSCTL_PROC")
-        room = int(re.search(r"char text\[(\d+)\]", handler)[1])
+        room_match = re.search(r"pad_sysctl_heap_report\(req,\s*(\d+),", handler) or re.search(r"char text\[(\d+)\]", handler)
+        room = int(room_match[1])
         widths = {"%d": 11, "%u": 10, "%x": 8, "%llx": 16, "%s": 8 * 10 - 1}
         for token, width in widths.items():
             fmt = fmt.replace(token, "0" * width)

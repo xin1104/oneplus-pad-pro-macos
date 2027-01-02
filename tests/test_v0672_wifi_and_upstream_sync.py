@@ -120,6 +120,7 @@ class V0672WifiAndUpstreamSyncTests(unittest.TestCase):
                 "    int e = apple80211(cmd == SIOCSA80211, *rq);\n"
                 '  static unsigned shown[2]; if (shown[out]++ < 24 && bl >= 240)\n'
                 "  lastIn = stats.packets_in; lastFrames = gRxFrames;\n"
+                "    seen = b[0] && b[0] != 127 && b[0] < 224 && !(b[0] == 169 && b[1] == 254);\n"
                 "    // Where the interface's input thread stands\n  }\n"
                 "  if (stalled > 3) return;\n}\n"
             )

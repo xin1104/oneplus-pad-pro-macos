@@ -434,10 +434,28 @@ OPTIONAL bool opd2404_usb_active();
 OPTIONAL bool opd2404_usb_device_enumerated();
 OPTIONAL bool opd2404_dp_is_active();
 OPTIONAL bool opd2404_sc8547_eval_policy(int,int,uint8_t,uint32_t,uint32_t);
+#ifdef TEST_MISSING_OPTIONAL
+struct AbsentHook {
+    bool operator&() const { return false; }
+    template <typename... Args> void operator()(Args...) const { assert(false && "absent hook called"); }
+};
+struct AbsentThermal {
+    bool operator&() const { return false; }
+    int32_t &operator[](int) const {
+        static int32_t dummy = 0;
+        assert(false && "absent thermal read");
+        return dummy;
+    }
+};
+static const AbsentHook opd2404_sc8547_on_unplug{};
+static const AbsentHook opd2404_clamshell_reevaluate{};
+static const AbsentThermal opd2404_thermal_now{};
+#else
 OPTIONAL void opd2404_sc8547_on_unplug(int,int);
 OPTIONAL void opd2404_clamshell_reevaluate();
-OPTIONAL bool opd2404_sc8547_set_pdqc_config();
 extern int32_t opd2404_thermal_now[5] OPTIONAL;
+#endif
+OPTIONAL bool opd2404_sc8547_set_pdqc_config();
 bool opd2404_svooc_stopped(bool) {return !live;}
 bool opd2404_svooc_available() {return available && !live;}
 int lastInTemp=0;
@@ -458,6 +476,12 @@ OPTIONAL bool opd2404_usb_device_enumerated() {return data;}
 OPTIONAL bool opd2404_dp_is_active() {return dp;}
 OPTIONAL bool opd2404_sc8547_eval_policy(int,int,uint8_t,uint32_t,uint32_t) {return true;}
 OPTIONAL bool opd2404_sc8547_set_pdqc_config() {return !live;}
+#ifndef TEST_MISSING_OPTIONAL
+int32_t opd2404_thermal_now[5] = {};
+unsigned unplugNotifyCalls = 0, clamshellReevalCalls = 0;
+OPTIONAL void opd2404_sc8547_on_unplug(int, int) { ++unplugNotifyCalls; }
+OPTIONAL void opd2404_clamshell_reevaluate() { ++clamshellReevalCalls; }
+#endif
 static PadBatteryReading wall() {
     PadBatteryReading r{};
     r.valid=(1u<<FieldCount)-1;
@@ -1146,7 +1170,10 @@ class PowerSleepTest(unittest.TestCase):
         fields = driver[driver.index("bool pumpIcl,"):driver.index("pumpErrors, pumpGeneration;")
                         + len("pumpErrors, pumpGeneration;")]
         code = GLINK.replace("@FIELDS@", fields).replace("@CONTROL@", control)
+        # Strict linking (no dynamic_lookup): verify both present and absent optional hook paths.
         self.compile_run(os.environ.get("CXX", "c++"), "c++17", ".cpp", code)
+        self.compile_run(os.environ.get("CXX", "c++"), "c++17", ".cpp",
+                         "#define TEST_MISSING_OPTIONAL 1\n" + code)
 
     def test_sleep_patches(self):
         for rel in ("xnu/opd2404-platform-sleep.patch", "armcpu/opd2404-spi-ipi-routes.patch"):

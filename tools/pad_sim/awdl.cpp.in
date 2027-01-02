@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <cassert>
+#include <cstdio>
+#include <vector>
+#include "PadAwdlProto.h"
+using namespace opd2404_awdl;
+using Bytes = std::vector<uint8_t>;
+// @QUEUE@
+struct Radio { FrameQueue<RxFrame> rx; } radio{}, *gRadio = &radio;
+bool gRxOpen = true;
+uint32_t gAwdlRxDrop, gAwdlAfRxDrop;
+int gRxLock;
+void IOSimpleLockLock(int) {}
+void IOSimpleLockUnlock(int) {}
+bool started() { return true; }
+uint64_t counterTicks() { return 42; }
+// @RX@
+
+Bytes aggregate(int count, int payload, bool align, bool wrapped, bool retry, int tail) {
+    Bytes raw;
+    for (int i = 0; i < count; ++i) {
+        Bytes eth(14 + payload, uint8_t(i + 1)), wire(1600);
+        eth[0] = 2; eth[6] = 4; eth[12] = 0x86; eth[13] = 0xdd;
+        unsigned n = encapEthToAwdlRaw80211(eth.data(), eth.size(), nullptr, 42, 100+i,
+                                            wire.data(), wire.size());
+        assert(n == 42u + payload);
+        if (!i) {
+            raw.assign(wire.begin(), wire.begin()+26);
+            raw[24] |= 0x80;
+            if (retry) raw[1] |= 8;
+            if (align) raw.insert(raw.end(), 2, 0);
+        }
+        unsigned len = n-26 + (wrapped ? 8 : 0);
+        raw.insert(raw.end(), eth.begin(), eth.begin()+12);
+        raw.push_back(len >> 8); raw.push_back(len);
+        if (wrapped) raw.insert(raw.end(), {0xaa,0xaa,3,0,0,0,uint8_t((n-26)>>8),uint8_t(n-26)});
+        raw.insert(raw.end(), wire.begin()+26, wire.begin()+n);
+        if (i+1 < count) raw.insert(raw.end(), (4-(14+len)%4)%4, 0);
+    }
+    raw.insert(raw.end(), tail, 0);
+    return raw;
+}
+
+int decode(const Bytes &raw, unsigned payload) {
+    uint8_t eth[1518];
+    int seen = 0;
+    auto count = decapAwdlRaw80211Multi(raw.data(), raw.size(), eth, sizeof(eth), nullptr,
+        [&](const uint8_t *p, unsigned n) {
+            ++seen;
+            assert(n == payload+14 && p[12] == 0x86 && p[13] == 0xdd);
+            for (unsigned i = 14; i < n; ++i) assert(p[i] == seen);
+        });
+    assert(count == unsigned(seen));
+    return seen;
+}
+int main() {
+    int total = 0, delivered = 0, htc = 0;
+    for (int n : {40,41,42,43,1500}) for (bool pad : {false,true})
+    for (bool wrap : {false,true}) for (bool retry : {false,true}) for (int tail : {0,1,2}) {
+        auto raw = aggregate(2,n,pad,wrap,retry,tail);
+        assert(opd2404_ath12k_awdl_rx(raw.data(),raw.size(),5180,-50));
+        RxFrame f{};
+        radio.rx.pop(f);
+        assert(f.kind == FrameKind::Ethernet && f.len == raw.size());
+        Bytes queued(f.bytes, f.bytes+f.len);
+        ++total;
+        delivered += decode(queued,n) == 2;
+        // The Order bit inserts a four-byte HTC field before the optional pad.
+        queued[1] |= 0x80;
+        queued.insert(queued.begin()+26,4,0);
+        htc += decode(queued,n) == 2;
+        queued.resize(queued.size()-tail-1);
+        assert(decode(queued,n) <= 1);
+        raw[16] ^= 1;
+        assert(!opd2404_ath12k_awdl_rx(raw.data(),raw.size(),5180,-50));
+    }
+
+    auto big = aggregate(3,1500,false,false,false,0);
+    unsigned largeDelivered = 0;
+    if (opd2404_ath12k_awdl_rx(big.data(),big.size(),5180,-50)) {
+        RxFrame f{};
+        radio.rx.pop(f);
+        largeDelivered = decode(Bytes(f.bytes, f.bytes+f.len),1500);
+    }
+    auto malformed = aggregate(1,40,true,true,false,0);
+    malformed[28+14+6] = 0xff;
+    assert(!decode(malformed,40));
+    auto oversized = aggregate(6,1500,true,true,false,0);
+    assert(!opd2404_ath12k_awdl_rx(oversized.data(),oversized.size(),5180,-50));
+    const auto beforeFull = gAwdlRxDrop;
+    auto pair = aggregate(2,1500,false,false,false,0);
+    unsigned claimed = 0;
+    for (unsigned i = 0; i < kQueueSlots+1; ++i)
+        claimed += opd2404_ath12k_awdl_rx(pair.data(),pair.size(),5180,-50);
+    assert(radio.rx.count == kQueueSlots);
+    const unsigned queued = radio.rx.count;
+    const unsigned overflow = gAwdlRxDrop - beforeFull;
+    RxFrame item{};
+    radio.rx.pop(item);
+    assert(opd2404_ath12k_awdl_rx(pair.data(),pair.size(),5180,-50));
+    assert(radio.rx.count == kQueueSlots);
+    gRxOpen = false;
+    assert(!opd2404_ath12k_awdl_rx(pair.data(),pair.size(),5180,-50));
+    printf("cases=%d delivered_pairs=%d htc_pairs=%d large_subframes=%u "
+           "claimed=%u queued=%u overflow=%u\n",total,delivered,htc,largeDelivered,claimed,queued,overflow);
+}

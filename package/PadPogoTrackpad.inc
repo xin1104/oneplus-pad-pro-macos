@@ -25,10 +25,17 @@ struct PadPogoTrackpad {
     static constexpr uint8_t kStateTouch = 4;
     static constexpr uint8_t kStateLift = 7;
 
+    // Partial MCU packets extend the last valid input, even when HID rejected it.
+    // Only acknowledged MT reports advance active/count and clear owed lifts.
+    Point raw[5]{};
+    unsigned rawCount = 0;
     Point active[5]{};
     unsigned count = 0;
+    unsigned pendingLifts = 0;
+    bool pendingButtonUp = false;
     PadPogoPalmState palmState{};
     uint8_t buttons = 0;
+    bool buttonFromMt = false;
     uint64_t startNs = 0;
     uint64_t lastMs = 0;
     uint64_t lastPacketNs = 0;
@@ -128,6 +135,7 @@ struct PadPogoTrackpad {
         }
         POGO_COUNT(padTouchReports);
         buttons = btn;
+        buttonFromMt = btn != 0;
         return true;
     }
 
@@ -145,37 +153,55 @@ struct PadPogoTrackpad {
         }
         POGO_COUNT(padTouchReports);
         buttons = nextButtons & 7u;
+        buttonFromMt = false;
+        return true;
+    }
+
+    void rememberReleases(uint8_t nextButton) {
+        for (unsigned i = 0; i < count; ++i)
+            if (!contains(raw, rawCount, active[i].id)) pendingLifts |= 1u << active[i].id;
+        if (buttons && !nextButton) pendingButtonUp = true;
+    }
+
+    bool pendingRelease() const { return pendingLifts || pendingButtonUp; }
+
+    // Complete rejected edges before a reused slot or switch can be pressed again.
+    // A newly attached HID starts in mouse mode. Wait for MT before retiring
+    // its slots or mechanical edge, even if only the switch was held.
+    bool retryReleases(IOService *service) {
+        if (!pendingRelease()) return true;
+        if (opd2404_pogo_mt_enabled(service)) {
+            if (!buttonFromMt && buttons > 1u) {
+                if (!sendLegacyMouse(service, 0, 0, 0)) return false;
+            }
+            const uint8_t target = pendingButtonUp ? 0 : buttons;
+            uint8_t fingers[5 * 9];
+            for (unsigned i = 0; i < count; ++i) {
+                const bool lift = pendingLifts & (1u << active[i].id);
+                packFinger(fingers + i * 9u, active[i], lift ? kStateLift : kStateTouch, target != 0);
+            }
+            if (!sendMtFrame(service, target, fingers, count)) return false;
+            unsigned kept = 0;
+            for (unsigned i = 0; i < count; ++i)
+                if (!(pendingLifts & (1u << active[i].id))) active[kept++] = active[i];
+            count = kept;
+            if (pendingLifts && !count) (void)sendMtFrame(service, target, nullptr, 0, 10);
+        } else {
+            if (pendingLifts || buttonFromMt || !sendLegacyMouse(service, 0, 0, 0)) return false;
+        }
+        pendingLifts = 0;
+        pendingButtonUp = false;
         return true;
     }
 
     // Called on disconnect / idle heartbeat lift with (keyboard, nullptr, 0, keepButtons).
     bool submit(IOService *service, const Point *, unsigned, uint8_t keepButtons) {
-        const uint8_t target = keepButtons ? 1u : 0u;
-        const bool hadContacts = (count > 0);
-        const bool changed = (buttons != target);
-
+        rawCount = 0;
         havePrev1 = false;
         accX = accY = 0;
         palmState.suppressing_touch = false;
-
-        if (!hadContacts && !changed) return true;
-
-        bool ok = true;
-        if (opd2404_pogo_mt_enabled(service)) {
-            if (hadContacts) {
-                uint8_t liftBuf[5 * 9];
-                for (unsigned i = 0; i < count; ++i)
-                    packFinger(liftBuf + i * 9u, active[i], kStateLift, target != 0);
-                ok = sendMtFrame(service, target, liftBuf, count);
-                if (ok) (void)sendMtFrame(service, target, nullptr, 0, 10);
-            } else {
-                ok = sendMtFrame(service, target, nullptr, 0);
-            }
-        } else if (changed) {
-            ok = sendLegacyMouse(service, target, 0, 0);
-        }
-        if (ok) count = 0;
-        return ok;
+        rememberReleases(keepButtons);
+        return retryReleases(service);
     }
 
     void update(IOService *service, const uint8_t *p, unsigned size) {
@@ -184,7 +210,7 @@ struct PadPogoTrackpad {
             return;
         }
         if (opd2404_pogo_touchpad_disabled(service)) {
-            if (count || buttons) (void)submit(service, nullptr, 0, 0);
+            (void)submit(service, nullptr, 0, 0);
             return;
         }
 
@@ -202,22 +228,30 @@ struct PadPogoTrackpad {
             next[n++] = {id, x, y};
         }
         // Preserve active contacts omitted from partial MCU updates.
-        for (unsigned i = 0; i < count; ++i) {
-            if (seen & (1u << active[i].id)) continue;
+        for (unsigned i = 0; i < rawCount; ++i) {
+            if (seen & (1u << raw[i].id)) continue;
             if (n == 5) { POGO_COUNT(padBad); return; }
-            next[n++] = active[i];
+            next[n++] = raw[i];
         }
 
         const uint8_t rawFlags = p[size - 1] & 3u;
         const uint8_t nextButton = rawFlags ? 1u : 0u;
+        const bool ready = retryReleases(service);
         const uint64_t pktNs = nowNs();
         const int palmMs = opd2404_pogo_get_palm_ms();
         if (opd2404_pogo_palm_should_suppress_with_button(
-                &palmState, count != 0, n, buttons != 0, nextButton,
+                &palmState, rawCount != 0, n, buttons && !pendingButtonUp, nextButton,
                 pktNs / 1000000ULL,
                 opd2404_pogo_last_typing_ms(service),
                 palmMs > 0 ? static_cast<uint32_t>(palmMs) : 0u)) {
             POGO_COUNT(padPalmSuppressed);
+            return;
+        }
+        if (rawCount > n) __atomic_add_fetch(&pogoStats.padLifts, rawCount - n, __ATOMIC_RELAXED);
+        if (n) memcpy(raw, next, n * sizeof(Point));
+        rawCount = n;
+        if (!ready) {
+            rememberReleases(nextButton);
             return;
         }
         if (n > 0 && n == count && nextButton == buttons &&
@@ -241,12 +275,17 @@ struct PadPogoTrackpad {
 
         POGO_COUNT(padFrames);
         if (n) POGO_COUNT(padContacts);
-        if (count > n) __atomic_add_fetch(&pogoStats.padLifts, count - n, __ATOMIC_RELAXED);
 
         if (nextButton && !buttons) POGO_COUNT(padClicks);
 
-        bool commitContacts = true;
         if (opd2404_pogo_mt_enabled(service)) {
+            if (!buttonFromMt && buttons > 1u) {
+                if (!sendLegacyMouse(service, 0, 0, 0)) {
+                    rememberReleases(0);
+                    return;
+                }
+            }
+            bool commitContacts = true;
             uint8_t fingers[10 * 9];
             unsigned outCount = 0;
             bool makeSent = false;
@@ -291,6 +330,12 @@ struct PadPogoTrackpad {
             }
             havePrev1 = false;
             accX = accY = 0;
+            if (commitContacts) {
+                if (n) memcpy(active, next, n * sizeof(Point));
+                count = n;
+            } else {
+                rememberReleases(nextButton);
+            }
         } else {
             // Early-boot fallback before macOS leashes multitouch mode: 8-byte relative mouse.
             int8_t dx = 0, dy = 0;
@@ -320,15 +365,8 @@ struct PadPogoTrackpad {
             }
             if (dx || dy || fallbackButtons != buttons) {
                 if (dx || dy) POGO_COUNT(padMoves);
-                if (!sendLegacyMouse(service, fallbackButtons, dx, dy) && n == 0 && count > 0) {
-                    commitContacts = false;
-                }
+                if (!sendLegacyMouse(service, fallbackButtons, dx, dy)) rememberReleases(nextButton);
             }
-        }
-
-        if (commitContacts) {
-            if (n) memcpy(active, next, n * sizeof(Point));
-            count = n;
         }
     }
 };

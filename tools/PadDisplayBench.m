@@ -8,12 +8,21 @@
 #include <time.h>
 
 static double now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9; }
-static unsigned latches(void) {
+// The primary display need not be the panel. DP flips are submissions, not latches.
+static bool readCount(bool external, unsigned *count) {
     char buf[2048] = {};
     size_t len = sizeof(buf);
-    if (sysctlbyname("hw.opd2404_display_pacing", buf, &len, NULL, 0)) return 0;
-    char *p = strstr(buf, "latches=");
-    return p ? (unsigned)strtoul(p+8, NULL, 10) : 0;
+    const char *key=external ? "hw.opd2404_dp_status" : "hw.opd2404_display_pacing";
+    if (sysctlbyname(key, buf, &len, NULL, 0)) return false;
+    buf[sizeof(buf)-1]=0;
+    const char *row=external ? strstr(buf, "ext: conn=1 ") : buf;
+    const char *field=external ? "flips=" : "latches=";
+    const char *p=row ? strstr(row, field) : NULL;
+    if (!p || (external && (size_t)(p-row) >= strcspn(row, "\n"))) return false;
+    char *end;
+    p+=strlen(field);
+    *count=(unsigned)strtoul(p,&end,10);
+    return end!=p;
 }
 
 static void pump(void) {
@@ -28,15 +37,31 @@ static void pump(void) {
 static int cmp64(const void *, const void *);
 static int animate(id<MTLDevice> gpu, id<MTLCommandQueue> q, unsigned frames, unsigned hz,
                    int pattern, bool separate) {
-    double scheduled[720], completed[720], intervals[720], previous=0;
+    enum { kMaxFrames = 3600 };
+    double scheduled[720], completed[720], intervals[kMaxFrames], previous=0;
     unsigned gaps=0;
-    if (!frames || frames>720) return 2;
+    if (!frames || frames>kMaxFrames || (separate && frames>720)) return 2;
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-    NSRect rect=pattern ? NSScreen.mainScreen.frame : NSMakeRect(0,0,760,440);
+    const bool native4k=pattern==4;
+    const char *choice=native4k ? "external" : getenv("PAD_BENCH_SCREEN");
+    NSScreen *screen=NSScreen.mainScreen;
+    if (choice) {
+        if (strcmp(choice,"external") && strcmp(choice,"internal")) return 10;
+        screen=nil;
+        for (NSScreen *candidate in NSScreen.screens) {
+            CGDirectDisplayID did=[candidate.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+            if (!!CGDisplayIsBuiltin(did)==!strcmp(choice,"internal")) { screen=candidate; break; }
+        }
+    }
+    if (!screen) return 10;
+    CGDirectDisplayID did=[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    const bool external=!CGDisplayIsBuiltin(did);
+    NSRect rect=pattern ? screen.frame : NSMakeRect(NSMidX(screen.frame)-380,NSMidY(screen.frame)-220,760,440);
+    printf("target=%s id=%u max_hz=%ld\n", external?"external":"internal",did,(long)screen.maximumFramesPerSecond);
     NSWindow *w = [[NSWindow alloc] initWithContentRect:rect
                     styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
-    if (!pattern) [w center];
+    if (!pattern && !choice) [w center];
     w.level = pattern ? NSScreenSaverWindowLevel : NSFloatingWindowLevel;
     if (pattern) { w.hasShadow=NO; w.opaque=YES; w.backgroundColor=NSColor.blackColor; }
     CAMetalLayer *layer = [CAMetalLayer layer];
@@ -44,12 +69,17 @@ static int animate(id<MTLDevice> gpu, id<MTLCommandQueue> q, unsigned frames, un
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.displaySyncEnabled = !pattern;
     if (pattern) { layer.opaque=YES; layer.framebufferOnly=NO; }
-    layer.drawableSize = pattern ? CGSizeMake(1024,724) : CGSizeMake(1520,880);
+    layer.drawableSize = native4k ? CGSizeMake(3840,2160) : pattern ? CGSizeMake(1024,724) : CGSizeMake(1520,880);
+    if (pattern) { [NSApp finishLaunching]; [NSApp activate]; }
+    [w orderFrontRegardless];
+    pump();
     w.contentView.wantsLayer = YES;
     if (pattern) {
         CGRect dst=w.contentView.bounds;
         CGSize physical=[w convertRectToBacking:dst].size;
-        layer.frame=[w convertRectFromBacking:CGRectMake(64,0,2872,2030)];
+        if (native4k && (physical.width!=3840 || physical.height!=2160 || screen.maximumFramesPerSecond!=60))
+            return 12;
+        layer.frame=(native4k || external) ? dst : [w convertRectFromBacking:CGRectMake(64,0,2872,2030)];
         layer.contentsScale=w.backingScaleFactor;
         printf("fixture frame=%.0fx%.0f scale=%.1f size=%.0fx%.0f\n",dst.size.width,dst.size.height,
                layer.contentsScale,physical.width,physical.height);
@@ -64,6 +94,16 @@ static int animate(id<MTLDevice> gpu, id<MTLCommandQueue> q, unsigned frames, un
             "a=(a^(a>>15))*0x846ca68bu; a^=a>>16;"
             "uint3 c=mode==1 ? uint3(xy.x/4,xy.y/3,(xy.x/32^xy.y/32)*11) : uint3(a,a>>8,a>>16);"
             "return float4(float3(c&255u)/255.f,1.f); }";
+        if (native4k) {
+            // A translating gradient and two markers move across both DP slices.
+            // Use the entire 4K render target, with no upscaling or CPU copies.
+            src=@"#include <metal_stdlib>\nusing namespace metal;\n"
+                "vertex float4 v(uint i [[vertex_id]]) { return float4(i==1?3.f:-1.f,i==2?3.f:-1.f,0,1); }"
+                "fragment float4 f(float4 p [[position]], constant uint& frame [[buffer(0)]]) {"
+                "float2 uv=p.xy/float2(3840.0,2160.0); float x=fract(uv.x-float(frame)/360.0);"
+                "float marker=1.0-smoothstep(0.005,0.006,abs(fract(x*2.0)-0.5));"
+                "return float4(0.08+0.58*marker,0.12+0.37*uv.y,0.26+0.34*abs(x*2.0-1.0),1.0); }";
+        }
         NSError *err=nil;
         id<MTLLibrary> library=[gpu newLibraryWithSource:src options:nil error:&err];
         if (!library) { NSLog(@"library %@",err); return 5; }
@@ -74,17 +114,19 @@ static int animate(id<MTLDevice> gpu, id<MTLCommandQueue> q, unsigned frames, un
         pipeline=[gpu newRenderPipelineStateWithDescriptor:pd error:&err];
         if (!pipeline) { NSLog(@"pipeline %@",err); return 6; }
     }
-    if (pattern) { [NSApp finishLaunching]; [NSApp activate]; }
-    [w orderFrontRegardless];
     pump();
     double start=0;
     unsigned count=0;
     __block unsigned errors=0;
     for(unsigned i=0; i<frames+36; ++i) @autoreleasepool {
         pump();
-        if(i==36) { count=latches(); previous=start=now(); }
+        if(i==36) {
+            if (![w.screen.deviceDescription[@"NSScreenNumber"] isEqual:screen.deviceDescription[@"NSScreenNumber"]] || !readCount(external,&count)) return 11;
+            previous=start=now();
+        }
         id<CAMetalDrawable> d = [layer nextDrawable];
         if(!d) return 3;
+        if(native4k && (d.texture.width!=3840 || d.texture.height!=2160)) return 12;
         id<MTLCommandBuffer> cb = [q commandBuffer];
         MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = d.texture;
@@ -96,7 +138,7 @@ static int animate(id<MTLDevice> gpu, id<MTLCommandQueue> q, unsigned frames, un
             [enc setRenderPipelineState:pipeline];
             // Every alternating capture must match one complete static pair
             // of half-frame hashes, even across a concurrent page flip.
-            const unsigned mode=pattern==3 ? 1u+(i&1u) : (unsigned)pattern;
+            const unsigned mode=native4k ? i : pattern==3 ? 1u+(i&1u) : (unsigned)pattern;
             [enc setFragmentBytes:&mode length:sizeof(mode) atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         }
@@ -132,12 +174,16 @@ static int animate(id<MTLDevice> gpu, id<MTLCommandQueue> q, unsigned frames, un
             const double stamp=now();
             const double dt=stamp-previous;
             intervals[i-36]=dt*1000.;
-            if (hz && dt*hz>1.5) ++gaps;
+            const unsigned maxHz = screen.maximumFramesPerSecond > 0 ? (unsigned)screen.maximumFramesPerSecond : 60u;
+            unsigned limit = external && hz > maxHz ? maxHz : hz;
+            if (limit && dt*limit>1.5) ++gaps;
             previous=stamp;
         }
     }
     double t=now()-start;
-    unsigned delta=latches()-count;
+    unsigned finalCount;
+    if (![w.screen.deviceDescription[@"NSScreenNumber"] isEqual:screen.deviceDescription[@"NSScreenNumber"]] || !readCount(external,&finalCount)) return 11;
+    unsigned delta=finalCount-count;
     [w orderOut:nil];
     qsort(intervals,frames,sizeof(double),cmp64);
     printf("client_intervals_ms p50=%.3f p99=%.3f max=%.3f gaps=%u\n",
@@ -149,7 +195,10 @@ static int animate(id<MTLDevice> gpu, id<MTLCommandQueue> q, unsigned frames, un
                frames,scheduled[frames/2],scheduled[frames*95/100],
                completed[frames/2],completed[frames*95/100]);
     }
-    printf("present hz=%u frames=%u wall=%.4f app_fps=%.2f latches=%u latch_hz=%.2f errors=%u\n",
+    if (external)
+        printf("present hz=%u frames=%u wall=%.4f app_fps=%.2f dp_flips=%u flip_hz=%.2f errors=%u\n",
+               hz,frames,t,frames/t,delta,delta/t,errors);
+    else printf("present hz=%u frames=%u wall=%.4f app_fps=%.2f latches=%u latch_hz=%.2f errors=%u\n",
             hz,frames,t,frames/t,delta,delta/t,errors);
     return errors?4:0;
 }
@@ -240,6 +289,11 @@ int main(int argc,char **argv) {
         if(!gpu||![gpu.name containsString:@"Adreno 750"])return 2;
         id<MTLCommandQueue> q=[gpu newCommandQueue];
         if(!q)return 2;
+        if(argc>1 && !strcmp(argv[1],"native4k")) {
+            const bool sustained=argc==3 && !strcmp(argv[2],"--long");
+            if (argc>2 && !sustained) return 2;
+            return animate(gpu,q,sustained ? 3600 : 720,60,4,false);
+        }
         if(argc>1 && !strcmp(argv[1],"encode"))return encode(gpu,q,1024,false);
         if(argc>1 && !strcmp(argv[1],"verify"))return encode(gpu,q,1024,true);
         if(argc>1 && (!strcmp(argv[1],"scaled") || !strcmp(argv[1],"standalone")))

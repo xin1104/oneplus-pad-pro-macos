@@ -24,6 +24,9 @@ typedef struct {
     uint64_t detachFull, detach1, detachTwo, detachRej;
 } FullSample;
 
+// --panel-only runs S7..S12 in our own windows on the display whose
+// hardware latch counters we read, even if DP is the primary desktop.
+static CGDirectDisplayID gPanel;
 static io_service_t gDisplaySvc = IO_OBJECT_NULL;
 static io_service_t gGpuSvc = IO_OBJECT_NULL;
 static mach_timebase_info_data_t gTb;
@@ -303,41 +306,45 @@ static void runCmd(const char *cmd) { int rc = system(cmd); (void)rc; }
 
 typedef void (^TickBlock)(double elapsedSec);
 
-typedef struct {
-    volatile int active;
-    uint64_t t0;
-    double duration;
-    __unsafe_unretained TickBlock block;
-} DLState;
+// runAll already runs on the main dispatch queue. Posting more work to
+// that queue from a nested run loop can defer every move until the sampler
+// stops, and those blocks must never outlive a stack-allocated callback state.
+typedef struct { uint64_t tick; } DLState;
 
 static CVReturn dlCallback(CVDisplayLinkRef dl, const CVTimeStamp *inNow, const CVTimeStamp *inOut,
                            CVOptionFlags flagsIn, CVOptionFlags *flagsOut, void *ctx) {
     (void)dl; (void)inNow; (void)inOut; (void)flagsIn; (void)flagsOut;
     DLState *st = (DLState *)ctx;
-    if (!st->active) return kCVReturnSuccess;
-    double sec = (double)(nowNs() - st->t0) / 1e9;
-    if (sec >= st->duration) {
-        st->active = 0;
-        return kCVReturnSuccess;
-    }
-    TickBlock blk = st->block;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (st->active) blk(sec);
-    });
+    __atomic_store_n(&st->tick, nowNs(), __ATOMIC_RELEASE);
     return kCVReturnSuccess;
 }
 
 static void runWithDisplayLink(double durationSec, TickBlock blk) {
     CVDisplayLinkRef dl = NULL;
-    CVDisplayLinkCreateWithActiveCGDisplays(&dl);
-    DLState st = { 1, nowNs(), durationSec, blk };
-    CVDisplayLinkSetOutputCallback(dl, dlCallback, &st);
-    CVDisplayLinkStart(dl);
-    while (st.active) {
-        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.004]];
+    CVReturn result = gPanel ? CVDisplayLinkCreateWithCGDisplay(gPanel, &dl)
+                             : CVDisplayLinkCreateWithActiveCGDisplays(&dl);
+    if (result != kCVReturnSuccess || !dl) exit(3);
+    DLState st = {0};
+    if (CVDisplayLinkSetOutputCallback(dl, dlCallback, &st) != kCVReturnSuccess) exit(4);
+    const uint64_t start = nowNs();
+    if (CVDisplayLinkStart(dl) != kCVReturnSuccess) exit(4);
+    uint64_t last = start;
+    unsigned moves = 0;
+    while ((nowNs() - start) / 1e9 < durationSec) {
+        @autoreleasepool {
+            [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
+            const uint64_t tick = __atomic_load_n(&st.tick, __ATOMIC_ACQUIRE);
+            if (tick > last) {
+                last = tick;
+                blk((tick - start) / 1e9);
+                ++moves;
+            }
+        }
     }
     CVDisplayLinkStop(dl);
     CVDisplayLinkRelease(dl);
+    printf("display_link_updates=%u\n", moves);
+    if (!moves) exit(5);
     pumpRunLoop(0.15);
 }
 
@@ -401,7 +408,7 @@ static void sendScrollPixels(int32_t dy) {
     return w;
 }
 
-- (void)runAll {
+- (void)runSystemScenes {
     Sampler s;
     pthread_t th;
 
@@ -490,11 +497,27 @@ static void sendScrollPixels(int32_t dy) {
         stopAndPrint("S6b_Apps_Overlay_Close", &s, th);
         pumpRunLoop(0.4);
     }
+}
 
+- (void)runAll {
+    NSPoint origin = NSZeroPoint;
+    if (gPanel) {
+        NSScreen *panel = nil;
+        for (NSScreen *screen in NSScreen.screens) {
+            if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == gPanel) panel = screen;
+        }
+        if (!panel || !gDisplaySvc || !gGpuSvc) exit(2);
+        origin = panel.frame.origin;
+        printf("panel id=%u origin=%.0f,%.0f\n", gPanel, origin.x, origin.y);
+    } else {
+        [self runSystemScenes];
+    }
+    Sampler s;
+    pthread_t th;
     [NSApp activateIgnoringOtherApps:YES];
 
     // S7: Opaque Window Move via CVDisplayLink (120Hz)
-    NSWindow *opaqueW = [self makeGlassWin:NSMakeRect(200, 200, 880, 560) title:@"Opaque CVDisplayLink" blur:NO];
+    NSWindow *opaqueW = [self makeGlassWin:NSMakeRect(origin.x + 200, origin.y + 200, 880, 560) title:@"Opaque CVDisplayLink" blur:NO];
     [opaqueW makeKeyAndOrderFront:nil];
     pumpRunLoop(0.35);
     {
@@ -502,7 +525,7 @@ static void sendScrollPixels(int32_t dy) {
         runWithDisplayLink(1.5, ^(double sec) {
             CGFloat x = 200.0 + 360.0 * (0.5 - 0.5 * cos(sec * 2.0 * M_PI));
             CGFloat y = 180.0 + 180.0 * sin(sec * 2.0 * M_PI);
-            [opaqueW setFrameOrigin:NSMakePoint(x, y)];
+            [opaqueW setFrameOrigin:NSMakePoint(origin.x + x, origin.y + y)];
         });
         stopAndPrint("S7_WindowMove_Opaque_CVDL_120Hz", &s, th);
     }
@@ -510,7 +533,7 @@ static void sendScrollPixels(int32_t dy) {
     pumpRunLoop(0.3);
 
     // S8: Glass Window Move 880x560 via CVDisplayLink (120Hz)
-    NSWindow *glassW = [self makeGlassWin:NSMakeRect(200, 200, 880, 560) title:@"Glass 880x560" blur:YES];
+    NSWindow *glassW = [self makeGlassWin:NSMakeRect(origin.x + 200, origin.y + 200, 880, 560) title:@"Glass 880x560" blur:YES];
     [glassW makeKeyAndOrderFront:nil];
     pumpRunLoop(0.35);
     {
@@ -518,29 +541,29 @@ static void sendScrollPixels(int32_t dy) {
         runWithDisplayLink(1.5, ^(double sec) {
             CGFloat x = 200.0 + 360.0 * (0.5 - 0.5 * cos(sec * 2.0 * M_PI));
             CGFloat y = 180.0 + 180.0 * sin(sec * 2.0 * M_PI);
-            [glassW setFrameOrigin:NSMakePoint(x, y)];
+            [glassW setFrameOrigin:NSMakePoint(origin.x + x, origin.y + y)];
         });
         stopAndPrint("S8_WindowMove_Glass_880x560_CVDL", &s, th);
     }
     pumpRunLoop(0.3);
 
     // S9: Large Glass Window Move 1200x760 via CVDisplayLink (120Hz)
-    [glassW setFrame:NSMakeRect(120, 120, 1200, 760) display:YES];
+    [glassW setFrame:NSMakeRect(origin.x + 120, origin.y + 120, 1200, 760) display:YES];
     pumpRunLoop(0.35);
     {
         startSampler(&s, &th);
         runWithDisplayLink(1.5, ^(double sec) {
             CGFloat x = 80.0 + 180.0 * (0.5 - 0.5 * cos(sec * 2.0 * M_PI));
             CGFloat y = 100.0 + 120.0 * sin(sec * 2.0 * M_PI);
-            [glassW setFrameOrigin:NSMakePoint(x, y)];
+            [glassW setFrameOrigin:NSMakePoint(origin.x + x, origin.y + y)];
         });
         stopAndPrint("S9_WindowMove_Glass_1200x760_CVDL", &s, th);
     }
     pumpRunLoop(0.3);
 
     // S10: Two Overlapping Glass Windows Drag (120Hz)
-    [glassW setFrame:NSMakeRect(200, 180, 880, 560) display:YES];
-    NSWindow *glassW2 = [self makeGlassWin:NSMakeRect(340, 240, 780, 500) title:@"Glass Top Overlap" blur:YES];
+    [glassW setFrame:NSMakeRect(origin.x + 200, origin.y + 180, 880, 560) display:YES];
+    NSWindow *glassW2 = [self makeGlassWin:NSMakeRect(origin.x + 340, origin.y + 240, 780, 500) title:@"Glass Top Overlap" blur:YES];
     [glassW2 makeKeyAndOrderFront:nil];
     pumpRunLoop(0.35);
     {
@@ -548,7 +571,7 @@ static void sendScrollPixels(int32_t dy) {
         runWithDisplayLink(1.5, ^(double sec) {
             CGFloat x = 220.0 + 360.0 * (0.5 - 0.5 * cos(sec * 2.0 * M_PI));
             CGFloat y = 180.0 + 180.0 * sin(sec * 2.0 * M_PI);
-            [glassW2 setFrameOrigin:NSMakePoint(x, y)];
+            [glassW2 setFrameOrigin:NSMakePoint(origin.x + x, origin.y + y)];
         });
         stopAndPrint("S10_TwoOverlappingGlass_Drag_CVDL", &s, th);
     }
@@ -560,12 +583,12 @@ static void sendScrollPixels(int32_t dy) {
         startSampler(&s, &th);
         runWithDisplayLink(1.5, ^(double sec) {
             double wave = 0.5 - 0.5 * cos(sec * 2.0 * M_PI);
-            NSRect r = NSMakeRect(200, 160, 620 + 480 * wave, 420 + 300 * wave);
+            NSRect r = NSMakeRect(origin.x + 200, origin.y + 160, 620 + 480 * wave, 420 + 300 * wave);
             [glassW setFrame:r display:YES];
         });
         stopAndPrint("S11_WindowResize_Glass_CVDL", &s, th);
     }
-    [glassW setFrame:NSMakeRect(200, 180, 880, 560) display:YES];
+    [glassW setFrame:NSMakeRect(origin.x + 200, origin.y + 180, 880, 560) display:YES];
     pumpRunLoop(0.3);
 
     // S12: Cold-Wake CoreAnimation 24 Layers after 1.5s idle
@@ -594,6 +617,11 @@ static void sendScrollPixels(int32_t dy) {
         stopAndPrint("S12_ColdWake_CoreAnim_24Layers", &s, th);
         [caHost removeFromSuperview];
         pumpRunLoop(0.3);
+    }
+
+    if (gPanel) {
+        [glassW orderOut:nil];
+        return;
     }
 
     // S13: FullScreen Enter & Exit
@@ -629,14 +657,22 @@ static void sendScrollPixels(int32_t dy) {
 }
 @end
 
-int main(void) {
+int main(int argc, char **argv) {
     @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        if (argc > 1) {
+            if (argc != 2 || strcmp(argv[1], "--panel-only")) return 2;
+            for (NSScreen *screen in NSScreen.screens) {
+                CGDirectDisplayID did = [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+                if (CGDisplayIsBuiltin(did)) { gPanel = did; break; }
+            }
+            if (!gPanel) return 2;
+        }
         mach_timebase_info(&gTb);
         gDisplaySvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NativeLegacyDisplay"));
         gGpuSvc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
         printf("Audit init: display=%u gpu=%u\n", (unsigned)gDisplaySvc, (unsigned)gGpuSvc);
-        NSApplication *app = [NSApplication sharedApplication];
-        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         AuditApp *delegate = [[AuditApp alloc] init];
         app.delegate = delegate;
         [app run];

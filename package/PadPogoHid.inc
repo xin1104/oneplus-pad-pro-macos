@@ -9,6 +9,7 @@
 #include "PadPogoPalmPolicy.h"
 extern "C" IOReturn opd2404_pogo_uart_write(void *, void *, const uint8_t *, unsigned);
 extern "C" void opd2404_pogo_wireless_pad_update(IOService *, const uint8_t *, size_t);
+extern "C" bool opd2404_pogo_wireless_pad_pending(void) __attribute__((weak_import));
 extern "C" int opd2404_backlight_step(int) __attribute__((weak_import));
 extern "C" void opd2404_display_input_activity(uint32_t sourceMask) __attribute__((weak_import));
 extern "C" void opd2404_pogo_wake_worker(void) __attribute__((weak_import));
@@ -922,7 +923,8 @@ static void clearWirelessResidual(PadPogoKeyboard *kb, bool detach = false)
     if (detach || wirelessPadActive) {
         const uint8_t liftAll = 0xff;
         opd2404_pogo_wireless_pad_update(kb, &liftAll, 1);
-        wirelessPadActive = false;
+        wirelessPadActive = !detach && (&opd2404_pogo_wireless_pad_pending != nullptr) &&
+                            opd2404_pogo_wireless_pad_pending();
     }
 }
 

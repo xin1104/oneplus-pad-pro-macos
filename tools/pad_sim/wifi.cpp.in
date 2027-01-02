@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Host-only Wi-Fi PCIe0 clock-gate / GDSC / MSI NoC-guard and concurrency simulation.
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <thread>
+#include <unordered_map>
+#include "PadWifiSleep.h"
+
+namespace wifi_sim {
+
+struct HwState {
+    std::atomic<uint32_t> gccVote0{OPD2404_WIFI_GCC_VOTE0_MASK};
+    std::atomic<uint32_t> gccVote8{OPD2404_WIFI_GCC_VOTE8_MASK};
+    std::atomic<uint32_t> gccGdscVote{0u};
+    std::atomic<uint32_t> gccCoreGdsc{1u << 31};
+    std::atomic<uint32_t> gccCoreCfg{0u};
+    std::atomic<uint32_t> gccPhyGdsc{1u << 31};
+    std::atomic<uint32_t> gccPhyCfg{0u};
+    std::atomic<uint32_t> gccCbcr[4]{{0u}, {0u}, {0u}, {0u}};
+    std::atomic<uint32_t> gccPipeMux{0u};
+    std::atomic<uint32_t> tcsrRef{1u};
+    std::atomic<uint32_t> parfPhyCtrl{0u};
+    std::atomic<uint32_t> parfLtssm{OPD2404_WIFI_PARF_LTSSM_EN};
+    std::atomic<uint32_t> dbiCmd{7u};
+    std::atomic<uint32_t> dbiDebug0{0x11u};
+    std::atomic<uint32_t> cfgCmd{7u};
+    std::atomic<uint32_t> perstIo{OPD2404_WIFI_GPIO_OUT_HIGH};
+    std::atomic<uint32_t> wlanEnIo{OPD2404_WIFI_GPIO_OUT_HIGH};
+    std::atomic<uint32_t> btEnIo{OPD2404_WIFI_GPIO_OUT_HIGH};
+    std::atomic<bool> blockCoreCfgDone{false};
+    std::atomic<bool> blockPhyCfgDone{false};
+    std::atomic<bool> faultCoreCfg{false};
+    std::atomic<bool> faultPhyCfg{false};
+    std::atomic<bool> faultCoreGdsc{false};
+    std::atomic<unsigned> nocFaults{0u};
+    std::atomic<unsigned> dbiWrites{0u};
+    std::atomic<unsigned> dbiReads{0u};
+    std::atomic<unsigned> dbiWritesWhileSpiUnmasked{0u};
+};
+
+static HwState gHw;
+
+static uint32_t hwRead(void *ctx, int space, uint32_t off) {
+    auto *h = static_cast<HwState *>(ctx);
+    if (space == kOpdWifiMmioGcc) {
+        switch (off) {
+            case OPD2404_WIFI_GCC_VOTE0_OFF: return h->gccVote0.load(std::memory_order_acquire);
+            case OPD2404_WIFI_GCC_VOTE8_OFF: return h->gccVote8.load(std::memory_order_acquire);
+            case OPD2404_WIFI_GCC_GDSC_VOTE_OFF: return h->gccGdscVote.load(std::memory_order_acquire);
+            case OPD2404_WIFI_GCC_PCIE0_GDSC_OFF:
+                return h->faultCoreGdsc.load(std::memory_order_acquire) ? 0xffffffffu : h->gccCoreGdsc.load(std::memory_order_acquire);
+            case OPD2404_WIFI_GCC_PCIE0_CFG_GDSC:
+                return h->faultCoreCfg.load(std::memory_order_acquire) ? 0xffffffffu : h->gccCoreCfg.load(std::memory_order_acquire);
+            case OPD2404_WIFI_GCC_PHY_GDSC_OFF: return h->gccPhyGdsc.load(std::memory_order_acquire);
+            case OPD2404_WIFI_GCC_PHY_CFG_GDSC:
+                return h->faultPhyCfg.load(std::memory_order_acquire) ? 0xffffffffu : h->gccPhyCfg.load(std::memory_order_acquire);
+            case OPD2404_WIFI_GCC_CFG_AHB_CBCR: return h->gccCbcr[0].load(std::memory_order_acquire);
+            case OPD2404_WIFI_GCC_MSTR_AXI_CBCR: return h->gccCbcr[1].load(std::memory_order_acquire);
+            case OPD2404_WIFI_GCC_SLV_AXI_CBCR: return h->gccCbcr[2].load(std::memory_order_acquire);
+            case OPD2404_WIFI_GCC_SLV_Q2A_CBCR: return h->gccCbcr[3].load(std::memory_order_acquire);
+            case OPD2404_WIFI_GCC_PIPE_MUX_OFF: return h->gccPipeMux.load(std::memory_order_acquire);
+            default: return 0u;
+        }
+    }
+    if (space == kOpdWifiMmioRef) return h->tcsrRef.load(std::memory_order_acquire);
+    if (space == kOpdWifiMmioPerst) return h->perstIo.load(std::memory_order_acquire);
+    if (space == kOpdWifiMmioWlanEn) return h->wlanEnIo.load(std::memory_order_acquire);
+    // Any CFG/DBI/PARF access without valid clocks/GDSC triggers a NoC fault!
+    static const opd2404_wifi_pci_hw_ops kReadOps{hwRead, nullptr, nullptr};
+    if (!opd2404_wifi_pcie_mmio_ready(&kReadOps, h)) {
+        h->nocFaults.fetch_add(1u, std::memory_order_acq_rel);
+        return 0xffffffffu;
+    }
+    if (space == kOpdWifiMmioCfg) return off == 0u ? 0x110717cbu : h->cfgCmd.load(std::memory_order_acquire);
+    if (space == kOpdWifiMmioDbi) {
+        if (off == OPD2404_WIFI_DBI_PORT_DEBUG0_OFF) return h->dbiDebug0.load(std::memory_order_acquire);
+        return h->dbiCmd.load(std::memory_order_acquire);
+    }
+    if (space == kOpdWifiMmioParf) {
+        if (off == OPD2404_WIFI_PARF_LTSSM_OFF) return h->parfLtssm.load(std::memory_order_acquire);
+        return h->parfPhyCtrl.load(std::memory_order_acquire);
+    }
+    return 0u;
+}
+
+static void hwWrite(void *ctx, int space, uint32_t off, uint32_t val) {
+    auto *h = static_cast<HwState *>(ctx);
+    if (space == kOpdWifiMmioGcc) {
+        switch (off) {
+            case OPD2404_WIFI_GCC_VOTE0_OFF: h->gccVote0.store(val, std::memory_order_release); return;
+            case OPD2404_WIFI_GCC_VOTE8_OFF: h->gccVote8.store(val, std::memory_order_release); return;
+            case OPD2404_WIFI_GCC_GDSC_VOTE_OFF: h->gccGdscVote.store(val, std::memory_order_release); return;
+            case OPD2404_WIFI_GCC_PCIE0_GDSC_OFF:
+                h->gccCoreGdsc.store(val & ~(1u << 31), std::memory_order_release);
+                if ((val & 1u) && !h->blockCoreCfgDone.load(std::memory_order_acquire))
+                    h->gccCoreCfg.store(1u << 15, std::memory_order_release);
+                return;
+            case OPD2404_WIFI_GCC_PHY_GDSC_OFF:
+                h->gccPhyGdsc.store(val & ~(1u << 31), std::memory_order_release);
+                if ((val & 1u) && !h->blockPhyCfgDone.load(std::memory_order_acquire))
+                    h->gccPhyCfg.store(1u << 15, std::memory_order_release);
+                return;
+            case OPD2404_WIFI_GCC_PIPE_MUX_OFF: h->gccPipeMux.store(val, std::memory_order_release); return;
+            default: return;
+        }
+    }
+    if (space == kOpdWifiMmioRef) { h->tcsrRef.store(val, std::memory_order_release); return; }
+    if (space == kOpdWifiMmioPerst) { h->perstIo.store(val, std::memory_order_release); return; }
+    if (space == kOpdWifiMmioWlanEn) { h->wlanEnIo.store(val, std::memory_order_release); return; }
+    static const opd2404_wifi_pci_hw_ops kReadOps{hwRead, nullptr, nullptr};
+    if (!opd2404_wifi_pcie_mmio_ready(&kReadOps, h)) {
+        h->nocFaults.fetch_add(1u, std::memory_order_acq_rel);
+        return;
+    }
+    if (space == kOpdWifiMmioParf) {
+        if (off == OPD2404_WIFI_PARF_LTSSM_OFF) {
+            h->parfLtssm.store(val, std::memory_order_release);
+            if (!(val & OPD2404_WIFI_PARF_LTSSM_EN)) h->dbiDebug0.store(0u, std::memory_order_release);
+        } else {
+            h->parfPhyCtrl.store(val, std::memory_order_release);
+        }
+    } else if (space == kOpdWifiMmioDbi) {
+        if (off == OPD2404_WIFI_DBI_CMD_OFF) h->dbiCmd.store(val, std::memory_order_release);
+    } else if (space == kOpdWifiMmioCfg) {
+        if (off == OPD2404_WIFI_DBI_CMD_OFF) h->cfgCmd.store(val, std::memory_order_release);
+    }
+}
+
+static void hwSleepMs(void *, uint32_t) {}
+static const opd2404_wifi_pci_hw_ops gOps{hwRead, hwWrite, hwSleepMs};
+
+static void resetHwOn() {
+    gHw.gccVote0.store(OPD2404_WIFI_GCC_VOTE0_MASK, std::memory_order_release);
+    gHw.gccVote8.store(OPD2404_WIFI_GCC_VOTE8_MASK, std::memory_order_release);
+    gHw.gccGdscVote.store(0u, std::memory_order_release);
+    gHw.gccCoreGdsc.store(1u << 31, std::memory_order_release);
+    gHw.gccCoreCfg.store(0u, std::memory_order_release);
+    gHw.gccPhyGdsc.store(1u << 31, std::memory_order_release);
+    gHw.gccPhyCfg.store(0u, std::memory_order_release);
+    for (int i = 0; i < 4; ++i) gHw.gccCbcr[i].store(0u, std::memory_order_release);
+    gHw.gccPipeMux.store(0u, std::memory_order_release);
+    gHw.tcsrRef.store(1u, std::memory_order_release);
+    gHw.parfPhyCtrl.store(0u, std::memory_order_release);
+    gHw.parfLtssm.store(OPD2404_WIFI_PARF_LTSSM_EN, std::memory_order_release);
+    gHw.dbiCmd.store(7u, std::memory_order_release);
+    gHw.dbiDebug0.store(0x11u, std::memory_order_release);
+    gHw.cfgCmd.store(7u, std::memory_order_release);
+    gHw.perstIo.store(OPD2404_WIFI_GPIO_OUT_HIGH, std::memory_order_release);
+    gHw.wlanEnIo.store(OPD2404_WIFI_GPIO_OUT_HIGH, std::memory_order_release);
+    gHw.blockCoreCfgDone.store(false, std::memory_order_release);
+    gHw.blockPhyCfgDone.store(false, std::memory_order_release);
+    gHw.faultCoreCfg.store(false, std::memory_order_release);
+    gHw.faultPhyCfg.store(false, std::memory_order_release);
+    gHw.faultCoreGdsc.store(false, std::memory_order_release);
+}
+
+static bool opd2404_wifi_pcie_mmio_active(void) {
+    return opd2404_wifi_pcie_mmio_ready(&gOps, &gHw);
+}
+
+// Production MSI constants & state stubs
+constexpr uint32_t kMsiSpi = 109u;
+constexpr uint32_t kMsiAddrLo = 0x820u;
+constexpr uint32_t kMsiAddrHi = 0x824u;
+constexpr uint32_t kMsiEnable0 = 0x828u;
+constexpr uint32_t kMsiMask0 = 0x82cu;
+constexpr uint32_t kMsiStatus0 = 0x830u;
+enum { kMsiIdle = 0, kMsiAttached = 1, kMsiStormMuted = 2 };
+
+static struct { uint64_t iova = 0x100000000ull; } gArena;
+static uint32_t gMsiMasked = 0, gMsiInFlight = 0, gMsiState = kMsiIdle;
+static uint32_t gMsiCount = 0, gMsiBits = 0, gMsiPending = 0;
+static uint32_t gWowWakeArmed = 0, gWowWakeTriggered = 0, gSleepRequest = 0;
+static bool gMsiLineAttached = false;
+static int gMsiAttachRc = 0;
+static std::atomic<bool> gSpiMasked{true};
+static std::atomic<bool> gInSuspend{false};
+static std::atomic<unsigned> gWakes{0u};
+static std::atomic<unsigned> gIrqModes{0u};
+static std::atomic<uint32_t> gStatusInject{1u};
+
+struct CheckedDbi {
+    std::atomic<uint32_t> regs[0x900 / 4]{};
+    struct Proxy {
+        CheckedDbi *self;
+        size_t idx;
+        operator uint32_t() const {
+            if (!opd2404_wifi_pcie_mmio_ready(&gOps, &gHw)) {
+                gHw.nocFaults.fetch_add(1u, std::memory_order_acq_rel);
+                return 0xffffffffu;
+            }
+            gHw.dbiReads.fetch_add(1u, std::memory_order_relaxed);
+            if (idx == kMsiStatus0 / 4) return gStatusInject.load(std::memory_order_acquire);
+            return self->regs[idx].load(std::memory_order_acquire);
+        }
+        Proxy &operator=(uint32_t v) {
+            if (!opd2404_wifi_pcie_mmio_ready(&gOps, &gHw)) {
+                gHw.nocFaults.fetch_add(1u, std::memory_order_acq_rel);
+                return *this;
+            }
+            if (gInSuspend.load(std::memory_order_acquire) &&
+                (idx == kMsiEnable0 / 4 || idx == kMsiMask0 / 4) &&
+                !gSpiMasked.load(std::memory_order_acquire)) {
+                gHw.dbiWritesWhileSpiUnmasked.fetch_add(1u, std::memory_order_acq_rel);
+            }
+            gHw.dbiWrites.fetch_add(1u, std::memory_order_relaxed);
+            self->regs[idx].store(v, std::memory_order_release);
+            return *this;
+        }
+    };
+    Proxy operator[](size_t i) { return Proxy{this, i}; }
+    explicit operator bool() const { return true; }
+} gMsiDbi;
+
+static int mockSpiMask(unsigned spi, bool mask) {
+    assert(spi == 32u + kMsiSpi);
+    gSpiMasked.store(mask, std::memory_order_release);
+    return 0;
+}
+static int mockSpiAttach(unsigned spi, bool, void (*)(void *), void *, void *, void *) {
+    assert(spi == 32u + kMsiSpi);
+    gSpiMasked.store(false, std::memory_order_release);
+    return 0;
+}
+static int (*armcpu_spi_mask)(unsigned, bool) = mockSpiMask;
+static int (*armcpu_spi_attach)(unsigned, bool, void (*)(void *), void *, void *, void *) = mockSpiAttach;
+static void sheng_wifi_wake() { gWakes.fetch_add(1u, std::memory_order_relaxed); }
+using event_t = void *;
+static void thread_wakeup(event_t) { gWakes.fetch_add(1u, std::memory_order_relaxed); }
+static void nw_wifi_irq_mode(int) { gIrqModes.fetch_add(1u, std::memory_order_relaxed); }
+static void IODelay(unsigned us) {
+    if (us >= 50u) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    else std::this_thread::yield();
+}
+static bool PE_parse_boot_argn(const char *, void *, int) { return false; }
+
+// @MSI@
+
+static void testGdscMatrix() {
+    unsigned rejected = 0, accepted = 0;
+    for (unsigned mask = 0; mask < 16u; ++mask) {
+        resetHwOn();
+        gHw.blockCoreCfgDone.store((mask & 1u) != 0u, std::memory_order_release);
+        gHw.blockPhyCfgDone.store((mask & 2u) != 0u, std::memory_order_release);
+        gHw.faultCoreCfg.store((mask & 4u) != 0u, std::memory_order_release);
+        gHw.faultPhyCfg.store((mask & 8u) != 0u, std::memory_order_release);
+        bool ok = opd2404_wifi_pci_suspend_sequence(&gOps, &gHw, true);
+        if (mask == 0u) {
+            if (ok) ++accepted;
+        } else {
+            if (!ok) ++rejected;
+        }
+    }
+
+    // Every single clock-gate missing bit must refuse MMIO and incur 0 NoC faults.
+    unsigned clockBlocks = 0;
+    for (unsigned fault = 0; fault < 7u; ++fault) {
+        resetHwOn();
+        gMsiLineAttached = true;
+        gMsiState = kMsiIdle;
+        if (fault == 0) gHw.gccCoreGdsc.store(0u, std::memory_order_release);
+        else if (fault == 1) gHw.gccVote0.store(0u, std::memory_order_release);
+        else if (fault == 2) gHw.gccVote8.store(0u, std::memory_order_release);
+        else gHw.gccCbcr[fault - 3].store(1u << 31, std::memory_order_release);
+        const unsigned writesBefore = gHw.dbiWrites.load(std::memory_order_acquire);
+        msiSuspendAndMask();
+        msiArmForWowWake();
+        msiDisarmWowWake();
+        if (!opd2404_wifi_pcie_mmio_ready(&gOps, &gHw) &&
+            gHw.dbiWrites.load(std::memory_order_acquire) == writesBefore) {
+            ++clockBlocks;
+        }
+    }
+    printf("gdsc_accepted=%u gdsc_rejected=%u clock_blocks=%u ", accepted, rejected, clockBlocks);
+}
+
+static void testMsiConcurrency() {
+    resetHwOn();
+    gMsiLineAttached = false;
+    gMsiState = kMsiIdle;
+    msiProgramAndAttach();
+    assert(gMsiLineAttached && !gSpiMasked.load(std::memory_order_acquire));
+
+    std::atomic<bool> stop{false};
+    std::atomic<unsigned> irqAttempts{0u};
+    std::thread irqThread([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            // Fire msiIrq unconditionally to stress the gMsiMasked/gMsiInFlight barrier
+            // even against already-in-flight GIC deliveries racing with clock collapse.
+            msiIrq(nullptr);
+            irqAttempts.fetch_add(1u, std::memory_order_relaxed);
+            std::this_thread::yield();
+        }
+    });
+
+    unsigned cycles = 0;
+    for (unsigned i = 0; i < 120u; ++i) {
+        gInSuspend.store(true, std::memory_order_release);
+        msiSuspendAndMask();
+        gInSuspend.store(false, std::memory_order_release);
+        if (!gSpiMasked.load(std::memory_order_acquire)) {
+            gHw.dbiWritesWhileSpiUnmasked.fetch_add(1u, std::memory_order_acq_rel);
+        }
+        // Now collapse clocks & GDSC; any stray DBI access from irqThread would trip nocFaults!
+        assert(opd2404_wifi_pci_suspend_sequence(&gOps, &gHw, true));
+        assert(!opd2404_wifi_pcie_mmio_ready(&gOps, &gHw));
+        // Calling msiSuspendAndMask again while clocks are OFF must perform 0 DBI writes and 0 NoC faults.
+        msiSuspendAndMask();
+        // Bring clocks back up and re-attach MSI.
+        resetHwOn();
+        msiProgramAndAttach();
+        ++cycles;
+    }
+
+    stop.store(true, std::memory_order_release);
+    irqThread.join();
+
+    // Counterfactual 1: IRQ handler stuck > 5 ms must cause msiSuspendAndMask / msiDisarmWowWake
+    // to return false with 0 DBI writes, 0 DBI reads, and allow restoring running state cleanly.
+    resetHwOn();
+    gMsiLineAttached = true;
+    __atomic_store_n(&gMsiState, kMsiAttached, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiMasked, 0u, __ATOMIC_RELEASE);
+    gSpiMasked.store(false, std::memory_order_release);
+    __atomic_store_n(&gMsiInFlight, 1u, __ATOMIC_RELEASE);
+    const unsigned dbiWritesBefore = gHw.dbiWrites.load(std::memory_order_acquire);
+    const unsigned dbiReadsBefore = gHw.dbiReads.load(std::memory_order_acquire);
+    const unsigned irqModesBefore = gIrqModes.load(std::memory_order_acquire);
+    const bool suspOkWhileStuck = msiSuspendAndMask();
+    const bool disarmOkWhileStuck = msiDisarmWowWake();
+    const bool noDbiTouchOnTimeout =
+        (gHw.dbiWrites.load(std::memory_order_acquire) == dbiWritesBefore) &&
+        (gHw.dbiReads.load(std::memory_order_acquire) == dbiReadsBefore) &&
+        (gIrqModes.load(std::memory_order_acquire) == irqModesBefore) &&
+        (__atomic_load_n(&gMsiState, __ATOMIC_ACQUIRE) == kMsiAttached);
+    msiRestoreAfterDrainTimeout();
+    const bool restoredCleanly =
+        (__atomic_load_n(&gMsiMasked, __ATOMIC_ACQUIRE) == 0u) &&
+        !gSpiMasked.load(std::memory_order_acquire) &&
+        (gHw.dbiWrites.load(std::memory_order_acquire) == dbiWritesBefore);
+    __atomic_store_n(&gMsiInFlight, 0u, __ATOMIC_RELEASE);
+    const unsigned drainTimeoutVetoed =
+        (!suspOkWhileStuck && !disarmOkWhileStuck && noDbiTouchOnTimeout && restoredCleanly) ? 1u : 0u;
+
+    // Counterfactual 2: opd2404_wifi_wow_check_and_clear_msi must respect GCC_VOTE0 clock gate
+    // and set gMsiMasked = 1 when clearing DBI on a live link.
+    resetHwOn();
+    __atomic_store_n(&gWowWakeArmed, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gWowWakeTriggered, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMsiMasked, 0u, __ATOMIC_RELEASE);
+    gHw.gccVote0.store(0u, std::memory_order_release);
+    const unsigned readsPreWow = gHw.dbiReads.load(std::memory_order_acquire);
+    const unsigned writesPreWow = gHw.dbiWrites.load(std::memory_order_acquire);
+    const bool blockedWhenVote0Off = !opd2404_wifi_wow_check_and_clear_msi() &&
+        gHw.dbiReads.load(std::memory_order_acquire) == readsPreWow &&
+        gHw.dbiWrites.load(std::memory_order_acquire) == writesPreWow;
+    resetHwOn();
+    gStatusInject.store(0x4u, std::memory_order_release);
+    const bool clearedWhenLive = opd2404_wifi_wow_check_and_clear_msi() &&
+        __atomic_load_n(&gMsiMasked, __ATOMIC_ACQUIRE) == 1u &&
+        __atomic_load_n(&gWowWakeArmed, __ATOMIC_ACQUIRE) == 0u &&
+        __atomic_load_n(&gWowWakeTriggered, __ATOMIC_ACQUIRE) == 1u;
+    const unsigned wowClearGuarded = (blockedWhenVote0Off && clearedWhenLive) ? 1u : 0u;
+
+    printf("wifi_cycles=%u noc_faults=%u spi_order_violations=%u bt_preserved=%u drain_timeout_vetoed=%u wow_clear_guarded=%u\n",
+           cycles, gHw.nocFaults.load(std::memory_order_acquire),
+           gHw.dbiWritesWhileSpiUnmasked.load(std::memory_order_acquire),
+           gHw.btEnIo.load(std::memory_order_acquire) == OPD2404_WIFI_GPIO_OUT_HIGH ? 1u : 0u,
+           drainTimeoutVetoed, wowClearGuarded);
+}
+
+} // namespace wifi_sim
+
+int main() {
+    wifi_sim::testGdscMatrix();
+    wifi_sim::testMsiConcurrency();
+    return 0;
+}

@@ -195,7 +195,11 @@ class InstallGuardrails(unittest.TestCase):
 
     def test_recovery_rejects_shifted_node_before_probe(self):
         table = layout.parse_gpt(*layout.build_synthetic_gpt(userdata_index=15), 60_817_408)
-        transport = host.HostTransport("offline")
+        # This geometry test needs neither a private identity file nor a USB probe.
+        with patch.object(host.pad_device_identity, "load_identity", return_value={}), \
+                patch.object(host.pad_device_identity, "discover_usb_serials",
+                             side_effect=AssertionError("unexpected hardware discovery")):
+            transport = host.HostTransport("offline")
         transport.require_recovery = Mock()
         transport._check_target = Mock(return_value="/dev/block/sda15")
         transport._text = Mock(return_value=str(table.userdata.first_lba * 8 + 8))

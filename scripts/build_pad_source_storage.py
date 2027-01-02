@@ -804,7 +804,12 @@ source = path.read_text()
 if direct_ufs:
     old = "    flags = ['-DNATIVE_UFS_SOURCE_API=1',"
     wifi_inputs = tree / "build/opd2404-wifi-inputs"
-    subprocess.run([sys.executable, device / "scripts/prepare_pad_wifi_inputs.py", "--output", wifi_inputs], check=True)
+    offline = os.environ.get("UNIXNU_PAD_BOARD_HEADERS") == "1"
+    if offline:
+        wifi_inputs.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(device / "package/PadWifiProfile.inc", wifi_inputs / "PadWifiProfile.inc")
+    else:
+        subprocess.run([sys.executable, device / "scripts/prepare_pad_wifi_inputs.py", "--output", wifi_inputs], check=True)
 
     if source.count(old) != 1:
         raise SystemExit("Review the changed source storage compiler flags")
@@ -880,10 +885,14 @@ if direct_ufs:
                      geni_spi / "GeniSpi.c", protocol_view]
     if os.environ.get("UNIXNU_PAD_IRIS33") == "1":
         sys.path.insert(0, str(device / "scripts"))
-        from stage_pad_iris_firmware import board_header, stage
         iris_dir = tree / "build/opd2404-iris33"
-        fw = stage(iris_dir, device / "out/power-caihong/oneplus/vpu33_4v.mbn")
-        (iris_dir / "PadIrisInputs.h").write_text(board_header(fw))
+        if offline:
+            iris_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(device / "package/PadIrisInputs.h", iris_dir / "PadIrisInputs.h")
+        else:
+            from stage_pad_iris_firmware import board_header, stage
+            fw = stage(iris_dir, device / "out/power-caihong/oneplus/vpu33_4v.mbn")
+            (iris_dir / "PadIrisInputs.h").write_text(board_header(fw))
         shared = device / "sources/UniXNU-sheng/package"
         iris = shared.parent / "drivers/QcomIris"
         flags = ["-DXNU_PAD_IRIS33=1", "-I", str(shared), "-I", str(iris_dir),

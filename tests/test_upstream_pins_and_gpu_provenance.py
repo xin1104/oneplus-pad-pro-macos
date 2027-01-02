@@ -226,12 +226,16 @@ class MetalBuildTests(TempCase):
 
         with (patch.multiple(r3, STAGE=self.root, OUT=out, MESA_COMPILER_LIBS=[]),
               patch.object(r3, "subprocess") as commands, patch("builtins.print"),
+              patch.object(r3, "resign_macho_adhoc", create=True, wraps=switch.resign_macho_adhoc) as resign,
               patch.object(r3, "machine_authentication", return_value={"blraaz": 1, "retab": 1})):
             commands.run.side_effect = run
             commands.check_output.side_effect = ["", "UUID: 12345678-1234-1234-1234-123456789012"]
             env = {"PAD_METAL_BIN": "bin", "PAD_METAL_LLVM": "llvm", "PAD_METAL_SDK": "sdk"}
             r3.link_and_audit(env, raw, raw, raw, {"cargo_lock_sha256": cargo_hash},
                               nm_pin=nm, mesa_revision=sources["mesa"]["commit"], seed_cache=seed)
+        resign.assert_called_once()
+        self.assertFalse(resign.call_args.kwargs["main_binary"])
+        self.assertEqual(set(resign.call_args.kwargs["special_slots"]), {1, 3})
         bundle = out / "staging/NativeAdrenoMetal.bundle"
         gpu = (bundle / "Contents/Resources/gpu-build.json").read_bytes()
         meta = json.loads(gpu)

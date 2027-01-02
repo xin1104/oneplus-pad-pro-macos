@@ -1,6 +1,7 @@
 """Bind the board digitizer, panel pointer and detachable keyboard to the macOS HID family ABI."""
 import json
 import os
+from pathlib import Path
 
 
 def build_touch_hid(device, tree, reference, namespace, root_image, pointers):
@@ -56,7 +57,9 @@ def build_touch_hid(device, tree, reference, namespace, root_image, pointers):
         link = headers / name
         if not link.exists():
             link.symlink_to(path, target_is_directory=True)
-    sdk_headers = device / ".cache/pad-metal-linux/sdk-extract/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk/System/Library/Frameworks/Kernel.framework/Versions/A/Headers"
+    default_sdk = device / ".cache/pad-metal-linux/sdk-extract/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk"
+    sdk = Path(os.environ.get("PAD_METAL_SDK") or default_sdk)
+    sdk_headers = sdk / "System/Library/Frameworks/Kernel.framework/Versions/A/Headers"
     if not (sdk_headers / "HIDDriverKit/IOHIDDevice.h").is_file():
         raise SystemExit("The generated IOHIDDevice interface is missing from the local Apple SDK")
     namespace["compile_cpp"](src, out / "NativeHidInput.o",

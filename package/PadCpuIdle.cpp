@@ -198,6 +198,14 @@ inline void writeMmioCval(bool virt, uint64_t cval)
     mmioWr32(gCntBase, off + 4U, static_cast<uint32_t>(cval >> 32));
 }
 
+inline uint64_t readMmioCval(bool virt)
+{
+    const uint32_t off = virt ? 0x30U : 0x20U;
+    const uint32_t lo = mmioRd32(gCntBase, off);
+    const uint32_t hi = mmioRd32(gCntBase, off + 4U);
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+}
+
 inline void writeMmioCtl(bool virt, uint32_t ctl)
 {
     mmioWr32(gCntBase, virt ? 0x3cU : 0x2cU, ctl);
@@ -986,23 +994,86 @@ extern "C" uint32_t opd2404_bcast_sleep_irq()
     return mode == kModeBcastCntp ? kBcastPhysSpi : mode == kModeBcastCntv ? kBcastVirtSpi : 0u;
 }
 
-extern "C" bool opd2404_bcast_sleep_arm(uint64_t delayTicks)
+extern "C" uint64_t opd2404_bcast_sleep_freq(void)
+{
+    return gCntBase ? gCntFreq : 0ULL;
+}
+
+extern "C" bool opd2404_bcast_sleep_istatus(void)
+{
+    if (!gCntBase) return false;
+    const uint32_t mode = __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
+    const bool virt = (mode != kModeBcastCntp);
+    // Per ARMv8 arch spec, CNTV/CNTP CTL.ISTATUS is only architecturally defined
+    // when ENABLE=1 (bit 0) and IMASK=0 (bit 1).
+    const uint32_t ctl = mmioRd32(gCntBase, virt ? 0x3cU : 0x2cU);
+    return ((ctl & 3U) == 1U) && ((ctl & 4U) != 0U);
+}
+
+extern "C" bool opd2404_bcast_sleep_diag(uint64_t *cntOut, uint64_t *cvalOut, uint32_t *ctlOut)
+{
+    if (!gCntBase) return false;
+    const uint32_t mode = __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
+    const bool virt = (mode != kModeBcastCntp);
+    if (cntOut) *cntOut = readMmioCnt(virt);
+    if (cvalOut) *cvalOut = readMmioCval(virt);
+    if (ctlOut) *ctlOut = mmioRd32(gCntBase, virt ? 0x3cU : 0x2cU);
+    return true;
+}
+
+extern "C" bool opd2404_bcast_sleep_program_masked(uint64_t delayTicks)
 {
     if (!gCntBase || !gCntFreq) return false;
     const uint32_t mode = __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
     const bool virt = (mode != kModeBcastCntp);
+    const uint32_t ctlOff = virt ? 0x3cU : 0x2cU;
+    writeMmioCtl(virt, 2U);
+    if ((mmioRd32(gCntBase, ctlOff) & 3U) != 2U) return false;
     const uint64_t now = readMmioCnt(virt);
-    writeMmioCval(virt, now + (delayTicks ? delayTicks : 192ULL));
+    const uint64_t delta = delayTicks ? delayTicks : 192ULL;
+    if (now > UINT64_MAX - delta) return false;
+    const uint64_t target = now + delta;
+    writeMmioCval(virt, target);
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (readMmioCval(virt) != target) return false;
+    if (readMmioCnt(virt) >= target) return false;
+    return (mmioRd32(gCntBase, ctlOff) & 3U) == 2U;
+}
+
+extern "C" bool opd2404_bcast_sleep_enable_output(void)
+{
+    if (!gCntBase || !gCntFreq) return false;
+    const uint32_t mode = __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
+    const bool virt = (mode != kModeBcastCntp);
+    const uint32_t ctlOff = virt ? 0x3cU : 0x2cU;
     writeMmioCtl(virt, 1U);
-    return true;
+    return (mmioRd32(gCntBase, ctlOff) & 3U) == 1U;
+}
+
+extern "C" bool opd2404_bcast_sleep_disarm_checked(void)
+{
+    if (!gCntBase) return false;
+    const uint32_t mode = __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
+    const bool virt = (mode != kModeBcastCntp);
+    const uint32_t ctlOff = virt ? 0x3cU : 0x2cU;
+    // Mask output wire first, push compare value to infinity, then read back CTL
+    // so the MMIO write reaches AOSS CNTBase0 and deasserts SPI 38/40 before GIC clear.
+    writeMmioCtl(virt, 2U);
+    writeMmioCval(virt, UINT64_MAX);
+    writeMmioCtl(virt, 2U);
+    const uint32_t rb = mmioRd32(gCntBase, ctlOff);
+    __asm__ volatile("dsb sy\n\tisb" ::: "memory");
+    return (rb & 3U) == 2U;
+}
+
+extern "C" bool opd2404_bcast_sleep_arm(uint64_t delayTicks)
+{
+    return opd2404_bcast_sleep_program_masked(delayTicks) && opd2404_bcast_sleep_enable_output();
 }
 
 extern "C" void opd2404_bcast_sleep_disarm(void)
 {
-    if (!gCntBase) return;
-    const uint32_t mode = __atomic_load_n(&gMode, __ATOMIC_ACQUIRE);
-    const bool virt = (mode != kModeBcastCntp);
-    writeMmioCtl(virt, 2U);
+    (void)opd2404_bcast_sleep_disarm_checked();
 }
 
 static inline uint64_t ticksToScaled64(uint64_t ticks, uint64_t freq, uint64_t scale)

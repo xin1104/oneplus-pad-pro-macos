@@ -6,6 +6,7 @@ import plistlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -317,7 +318,7 @@ class CaihongStatusBentoTests(unittest.TestCase):
             exe = Path(tmp) / "bento_policy_cpp"
             src.write_text(BENTO_POLICY_HARNESS, encoding="utf-8")
             subprocess.run(
-                [CXX, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{ROOT}", str(src), "-o", str(exe)],
+                [CXX, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", "-iquote", str(ROOT), str(src), "-o", str(exe)],
                 check=True,
             )
             subprocess.run([str(exe)], check=True)
@@ -521,6 +522,15 @@ class CaihongStatusBentoTests(unittest.TestCase):
             '#import "CaihongMenuBarRenderer.h"',
             '#import "CaihongStatusPopover.h"',
             "NSPopoverDelegate",
+            "NSPopoverBehaviorTransient",
+            "self.popover.animates = NO;",
+            "sendActionOn:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)",
+            "closePopoverIfShown",
+            "popoverClosedAtSec",
+            "popoverClosedEventNumber",
+            "PadMouseClickEventNumber",
+            "PadPopoverShouldSuppressReopen",
+            "CaihongMonotonicSeconds()",
             "CaihongStatusPopoverDelegate",
             "handleStatusBarClick:",
             "PadMigrateDockThreeFingerGesturesOnce",
@@ -547,6 +557,10 @@ class CaihongStatusBentoTests(unittest.TestCase):
             self.assertIn(token, main_m)
         self.assertNotIn("showClassicMenuAtView:", main_m)
         self.assertNotIn("rebuildMenu", main_m)
+        self.assertNotIn("CFAbsoluteTimeGetCurrent()", main_m)
+        sleep_fn = main_m.split("- (void)handleSystemSleep:", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("[self closePopoverIfShown];", sleep_fn)
+        self.assertNotIn("performClose:", sleep_fn)
         # 滑动性能与纯 AppKit 零 QuartzCore 守卫：保持图层缓存、禁用越界 CALayer 属性访问与异步绘制数据竞争、启用 Overlay 滚动条并停止每 2 秒轮询 boot-switch
         self.assertNotIn("self.layer.", popover)
         self.assertNotIn("drawsAsynchronously", popover)
@@ -603,6 +617,303 @@ class CaihongStatusBentoTests(unittest.TestCase):
 
         did_show_fn = main_m.split("- (void)popoverDidShow:(NSNotification *)notification {", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("resetTransientLayoutStateAndRebuild:NO", did_show_fn)
+
+    def test_popover_performance_and_bar_snapshot_merge_contracts(self):
+        comp_dir = ROOT / "userland/pad-companion"
+        popover = (comp_dir / "CaihongStatusPopover.h").read_text(encoding="utf-8")
+        self.assertIn("CaihongDetailRowsView", popover)
+        self.assertIn("NSBitmapImageRep", popover)
+        self.assertIn("viewDidChangeEffectiveAppearance", popover)
+        self.assertIn("_cachedGradAppearanceName", popover)
+        self.assertIn("applyPowerPill:_pwrPill fullWidth:", popover)
+        self.assertIn("pill.frame = nextFrame;", popover)
+        self.assertIn("NSCompositingOperationSourceOver", popover)
+        self.assertIn("invalidateAppearance", popover)
+
+        upd_win = (comp_dir / "CaihongUpdateWindow.h").read_text(encoding="utf-8")
+        self.assertNotIn("NSVisualEffectStateActive", upd_win)
+
+        renderer = (comp_dir / "CaihongMenuBarRenderer.h").read_text(encoding="utf-8")
+        self.assertIn("drawTintedSymbolNamed:", renderer)
+        self.assertNotIn('(__bridge const void *)sym', renderer)
+
+        main_m = (comp_dir / "PadCompanion.m").read_text(encoding="utf-8")
+        self.assertIn("PadMergeBarSnapshotInto(", main_m)
+        bar_async = main_m.split("- (void)refreshStatusBarTitleAsync {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("PadMergeBarSnapshotInto(", bar_async)
+        self.assertIn("telemetryPendingRefresh", bar_async)
+        ctrl_ref = main_m.split("- (void)refreshAfterControlChange {", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("pushSnapshotToPopover", ctrl_ref)
+        self.assertIn("refreshPopoverAndBarAsync", ctrl_ref)
+        self.assertNotIn("refreshPopoverAndBar]", ctrl_ref)
+        self.assertIn("refreshStatusBarTitleAsync", ctrl_ref)
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("clang"), "需要 macOS clang + AppKit")
+    def test_companion_objc_runtime_behavior(self):
+        main_m = (ROOT / "userland/pad-companion/PadCompanion.m").read_text(encoding="utf-8")
+        merge_start = main_m.index("static void PadMergeBarSnapshotInto(")
+        merge_end = main_m.index("\n- (void)refreshStatusBarTitle {", merge_start)
+        merge_fn = main_m[merge_start:merge_end]
+        ev_start = main_m.index("static NSInteger PadMouseClickEventNumber(")
+        ev_end = main_m.index("\n- (void)recordPopoverCloseFromCurrentEvent {", ev_start)
+        ev_fn = main_m[ev_start:ev_end]
+        harness = r'''
+#undef NDEBUG
+#import <AppKit/AppKit.h>
+#import <assert.h>
+#import <math.h>
+#import <string.h>
+#import "userland/pad-companion/CaihongMetrics.h"
+#import "userland/pad-companion/CaihongMenuBarRenderer.h"
+#import "userland/pad-companion/CaihongStatusPopover.h"
+
+''' + merge_fn + "\n" + ev_fn + r'''
+
+static CaihongDetailRowsView *findDetailView(NSView *v) {
+    if ([v isKindOfClass:[CaihongDetailRowsView class]]) return (CaihongDetailRowsView *)v;
+    for (NSView *sub in v.subviews) {
+        CaihongDetailRowsView *hit = findDetailView(sub);
+        if (hit) return hit;
+    }
+    return nil;
+}
+
+static CaihongPillButton *findPillByTextPrefix(NSView *v, NSString *prefix) {
+    if ([v isKindOfClass:[CaihongPillButton class]]) {
+        CaihongPillButton *p = (CaihongPillButton *)v;
+        if (p.pillText && [p.pillText hasPrefix:prefix]) return p;
+    }
+    for (NSView *sub in v.subviews) {
+        CaihongPillButton *hit = findPillByTextPrefix(sub, prefix);
+        if (hit) return hit;
+    }
+    return nil;
+}
+
+int main(void) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+
+        /* 0. Verify PadMouseClickEventNumber & PadPopoverCloseGuard across all interaction sequences. */
+        NSEvent *appKitEv = [NSEvent otherEventWithType:NSEventTypeAppKitDefined
+                                               location:NSZeroPoint
+                                          modifierFlags:0
+                                              timestamp:0
+                                           windowNumber:0
+                                                context:nil
+                                                subtype:0
+                                                  data1:0
+                                                  data2:0];
+        assert(PadMouseClickEventNumber(appKitEv) == 0);
+        NSEvent *keyEv = [NSEvent keyEventWithType:NSEventTypeKeyDown
+                                          location:NSZeroPoint
+                                     modifierFlags:0
+                                         timestamp:0
+                                      windowNumber:0
+                                           context:nil
+                                        characters:@"\x1b"
+                       charactersIgnoringModifiers:@"\x1b"
+                                         isARepeat:NO
+                                           keyCode:53];
+        assert(PadMouseClickEventNumber(keyEv) == 0);
+        NSEvent *mouseEv1 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                               location:NSZeroPoint
+                                          modifierFlags:0
+                                              timestamp:0
+                                           windowNumber:0
+                                                context:nil
+                                            eventNumber:4242
+                                             clickCount:1
+                                               pressure:1.0];
+        NSEvent *mouseEv2 = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                               location:NSZeroPoint
+                                          modifierFlags:0
+                                              timestamp:0
+                                           windowNumber:0
+                                                context:nil
+                                            eventNumber:4243
+                                             clickCount:1
+                                               pressure:1.0];
+        assert(PadMouseClickEventNumber(mouseEv1) == 4242);
+
+        /* 0a. Same-click bounce suppressed once and consumed; immediate distinct click allowed. */
+        PadPopoverCloseGuard guard = {0};
+        PadPopoverRecordClose(&guard, mouseEv1, 100.0);
+        /* Secondary close notification (e.g. popoverDidClose) must not overwrite timestamp or event. */
+        PadPopoverRecordClose(&guard, appKitEv, 100.05);
+        assert(fabs(guard.closedAtMonoSec - 100.0) < 1e-6);
+        assert(guard.closedEventNumber == 4242);
+        assert(PadPopoverShouldSuppressReopen(&guard, mouseEv1, 100.01, 0.20) == YES);
+        assert(PadPopoverShouldSuppressReopen(&guard, mouseEv2, 100.06, 0.20) == NO);
+
+        /* 0b. Distinct rapid mouse click after close is NOT swallowed. */
+        PadPopoverRecordClose(&guard, mouseEv1, 200.0);
+        assert(PadPopoverShouldSuppressReopen(&guard, mouseEv2, 200.05, 0.20) == NO);
+
+        /* 0c. Keyboard Esc close clears stale mouse eventNumber and uses 200 ms monotonic window. */
+        PadPopoverResetCloseGuard(&guard);
+        guard.closedEventNumber = 4242;
+        PadPopoverRecordClose(&guard, keyEv, 300.0);
+        assert(guard.closedEventNumber == 0);
+        assert(PadPopoverShouldSuppressReopen(&guard, mouseEv1, 300.05, 0.20) == YES);
+        assert(PadPopoverShouldSuppressReopen(&guard, mouseEv1, 300.25, 0.20) == NO);
+
+        /* 0d. Expired mouse eventNumber (>= 200 ms) never suppresses even if eventNumber repeats. */
+        PadPopoverRecordClose(&guard, mouseEv1, 400.0);
+        assert(PadPopoverShouldSuppressReopen(&guard, mouseEv1, 400.25, 0.20) == NO);
+
+        /* 0e. Menu bar renderer temperature signature matches rounded drawing (40.4 C vs 40.5 C). */
+        CaihongMenuBarRenderer *barRenderer = [[CaihongMenuBarRenderer alloc] init];
+        CaihongTelemetrySnapshot t404, t405;
+        memset(&t404, 0, sizeof(t404));
+        memset(&t405, 0, sizeof(t405));
+        t404.thermal.has_cpu = true; t404.thermal.cpu_deci_c = 404;
+        t405.thermal.has_cpu = true; t405.thermal.cpu_deci_c = 405;
+        CaihongBarDisplayPrefs tPrefs;
+        memset(&tPrefs, 0, sizeof(tPrefs));
+        tPrefs.liveBarEnabled = true;
+        tPrefs.showTemp = true;
+        NSString *sig404 = [barRenderer signatureForSnapshot:&t404 prefs:tPrefs hasUpdate:NO];
+        NSString *sig405 = [barRenderer signatureForSnapshot:&t405 prefs:tPrefs hasUpdate:NO];
+        assert(![sig404 isEqualToString:sig405]);
+        assert([sig404 containsString:@"T=40,"]);
+        assert([sig405 containsString:@"T=41,"]);
+
+        /* 1. Verify PadMergeBarSnapshotInto preserves all full-panel capability bits & hardware metadata. */
+        CaihongTelemetrySnapshot full;
+        memset(&full, 0, sizeof(full));
+        full.cpuTotalPct = 12;
+        full.hasTorch = true;
+        full.torchPct = 50;
+        full.hasNightShift = true;
+        full.nightShiftKelvin = 3800;
+        full.hasChargeLimit = true;
+        full.chargeLimitPct = 80;
+        full.hasPogoMacKeys = true;
+        full.pogoMacKeys = 1;
+        full.panelHz = 120;
+        full.panelAutoMode = 1;
+        full.hasPanelAutoMinHz = true;
+        full.panelAutoMinHz = 60;
+        full.cpuFreq.valid = true;
+        full.cpuFreq.max_mhz = 3302;
+        full.memory.valid = true;
+        full.memory.used_percent = 45;
+        full.memory.total_bytes = 16ULL << 30;
+        full.battery.percent = 80;
+        full.battery.temp_deci_c = 320;
+        full.battery.external_power = false;
+        full.power.load_deci_w = 45;
+        strlcpy(full.hwModel, "OPD2404", sizeof(full.hwModel));
+
+        CaihongTelemetrySnapshot bar;
+        memset(&bar, 0, sizeof(bar));
+        bar.cpuTotalPct = 42;
+        bar.battery.percent = 87;
+        bar.battery.temp_deci_c = 345;
+        bar.battery.external_power = false;
+        bar.power.load_deci_w = 55;
+        bar.thermal.has_cpu = true;
+        bar.thermal.cpu_deci_c = 415;
+        bar.thermal.has_cpu_hotspot = true;
+        bar.thermal.cpu_hotspot_deci_c = 460;
+
+        CaihongBarDisplayPrefs prefs;
+        memset(&prefs, 0, sizeof(prefs));
+        prefs.liveBarEnabled = true;
+        prefs.showCpu = true;
+        prefs.showPower = true;
+        prefs.showTemp = true;
+        PadMergeBarSnapshotInto(&full, &bar, prefs);
+
+        assert(full.cpuTotalPct == 42);
+        assert(full.battery.percent == 87);
+        assert(full.thermal.has_cpu && full.thermal.cpu_deci_c == 415);
+        assert(full.hasTorch && full.torchPct == 50);
+        assert(full.hasNightShift && full.nightShiftKelvin == 3800);
+        assert(full.hasChargeLimit && full.chargeLimitPct == 80);
+        assert(full.hasPogoMacKeys && full.pogoMacKeys == 1);
+        assert(full.panelHz == 120 && full.panelAutoMode == 1 && full.hasPanelAutoMinHz && full.panelAutoMinHz == 60);
+        assert(full.cpuFreq.valid && full.cpuFreq.max_mhz == 3302);
+        assert(full.memory.valid && full.memory.used_percent == 45);
+        assert(strcmp(full.hwModel, "OPD2404") == 0);
+
+        /* 2. Real CaihongStatusPopoverController in-place update, _pwrPill dynamic width, and CaihongDetailRowsView. */
+        CaihongStatusPopoverController *vc = [[CaihongStatusPopoverController alloc] init];
+        CaihongPanelControlState ctrl;
+        memset(&ctrl, 0, sizeof(ctrl));
+        ctrl.expandDetails = true;
+        ctrl.bootStatusKnown = true;
+        ctrl.perfProfile = 1;
+        ctrl.autoSleepDelaySec = 30;
+        ctrl.oskFocusMode = false;
+
+        [vc updateWithSnapshot:&full controlState:ctrl currentVersion:@"0.6.88"
+                    checkedTag:nil otaStage:nil nextBootLabel:@"macOS" hasPendingBootReq:NO];
+        NSView *root = vc.view;
+        assert(root != nil);
+        CaihongDetailRowsView *detailBefore = findDetailView(root);
+        assert(detailBefore != nil && detailBefore.rows.count > 0);
+        CaihongPillButton *pwrPill = findPillByTextPrefix(root, @"整机功耗") ?: findPillByTextPrefix(root, @"Load ");
+        assert(pwrPill != nil);
+        CGFloat batteryPillW = pwrPill.frame.size.width;
+        assert(batteryPillW >= 82.0 && batteryPillW <= 188.0);
+
+        /* Flip pure toggle/segment states AND plug in 65W SUPERVOOC: MUST update in-place without rebuilding tree! */
+        ctrl.keepAwake = true;
+        ctrl.autoRotateUnlocked = true;
+        ctrl.reverseMouse = true;
+        ctrl.reverseTrackpad = true;
+        ctrl.touchWakeEnabled = true;
+        ctrl.perfProfile = 2;
+        ctrl.autoSleepDelaySec = 60;
+        full.torchPct = 100;
+        full.nightShiftKelvin = 3000;
+        full.chargeLimitPct = 90;
+        full.battery.external_power = true;
+        full.battery.is_charging = true;
+        full.charger.protocol = PAD_CHG_PROTO_SUPERVOOC;
+        full.power.supervooc_active = true;
+        full.power.fast_charging = true;
+        full.power.input_deci_w = 650;
+
+        [vc updateWithSnapshot:&full controlState:ctrl currentVersion:@"0.6.88"
+                    checkedTag:nil otaStage:nil nextBootLabel:@"macOS" hasPendingBootReq:NO];
+        CaihongDetailRowsView *detailAfter = findDetailView(root);
+        assert(detailAfter == detailBefore); /* Zero full-tree rebuild! */
+        assert([pwrPill.pillText containsString:@"65"]);
+        assert(pwrPill.pillStyle == CaihongPillSupervooc);
+        assert(pwrPill.frame.size.width > batteryPillW + 10.0);
+        assert(pwrPill.frame.size.width <= 188.0);
+
+        /* Appearance invalidation must succeed cleanly. */
+        [vc invalidateAppearance];
+
+        /* Changing structural flag oskFocusMode (adds Keyboard Mode row) MUST rebuild layout cleanly. */
+        ctrl.oskFocusMode = true;
+        [vc updateWithSnapshot:&full controlState:ctrl currentVersion:@"0.6.88"
+                    checkedTag:nil otaStage:nil nextBootLabel:@"macOS" hasPendingBootReq:NO];
+        CaihongDetailRowsView *detailRebuilt = findDetailView(root);
+        assert(detailRebuilt != nil && detailRebuilt != detailBefore);
+    }
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "companion_behavior.m"
+            exe = Path(tmp) / "companion_behavior"
+            src.write_text(harness, encoding="utf-8")
+            subprocess.run(
+                [
+                    "clang", "-fobjc-arc", "-fblocks", "-O2", "-Wall", "-Wextra", "-Werror",
+                    "-Wno-deprecated-declarations", "-iquote", str(ROOT),
+                    f"-I{ROOT / 'userland/pad-companion'}", f"-I{ROOT / 'package'}",
+                    str(src), "-framework", "AppKit", "-framework", "Foundation", "-framework", "IOKit",
+                    "-o", str(exe),
+                ],
+                check=True,
+            )
+            subprocess.run([str(exe)], check=True, timeout=15)
 
 
 if __name__ == "__main__":

@@ -22,8 +22,8 @@ from types import SimpleNamespace
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from installer import (apple_inputs, assemble, baseline, boot_guard, boot_slot, device_firmware, executor,
-                       f2fs_shrink, layout, macos_seed, prebuilt, root_policy)
+from installer import (apple_inputs, assemble, baseline, boot_guard, boot_slot, device_firmware,
+                       esp_publish, executor, f2fs_shrink, layout, macos_seed, prebuilt, root_policy)
 from installer.state import atomic_write, file_sha256, work_lock
 
 RUN = Path("/run/caihong")
@@ -790,6 +790,15 @@ class LocalDisk:
             raise ValueError("启动分区容量异常")
         shutil.copyfile(self.node("unixnu-boot"), path)
 
+    def write_existing_partition(self, name, old, new, *, reverse):
+        if name == "unixnu-boot":
+            esp_publish.publish(self.node(name), old, new, reverse=reverse)
+        elif name == "macos_nvram":
+            esp_publish.write_guard(self.node(name), (old if reverse else new).read_bytes(),
+                                    expected_old=old.read_bytes(), expected_new=new.read_bytes(), reverse=reverse)
+        else:
+            raise ValueError("不支持的启动卷")
+
     def write_partition(self, name, path):
         if name in ("metadata", "userdata"):
             raise ValueError("禁止写入用户分区")
@@ -1308,6 +1317,11 @@ class TabletRuntime:
         self.metadata_erased = False
         self.lock_failure = None
         self.prepared = {}
+        self.prepared_esp_entries = []
+        self.prepared_esp_dirs = 0
+        self.preflight_esp_digest = None
+        self.previous_esp = None
+        self.previous_esp_digest = None
         self.fw_blobs = None
         self.persistent_stages: list[str] = []
         self.failure = None
@@ -1440,7 +1454,7 @@ class TabletRuntime:
     def _backup_readable_on_esp(self) -> bool:
         """仅在实际确认 unixnu-boot 分区已生效且内含可读原厂备份清单时返回 True。"""
         stages = set(self.persistent_stages)
-        if self.action in ("upgrade", "restore"):
+        if self.action in ("upgrade", "reinstall", "restore"):
             has_esp_part = "tx:partition" not in stages
         else:
             has_esp_part = "esp_and_nvram_staged" in stages and bool(stages & {"gpt_committed", "gpt_written", "tx:partition"})
@@ -1669,6 +1683,11 @@ class TabletRuntime:
                 self.params = None
                 self.seed_settings = {}
                 self.prepared = {}
+                self.prepared_esp_entries = []
+                self.prepared_esp_dirs = 0
+                self.preflight_esp_digest = None
+                self.previous_esp = None
+                self.previous_esp_digest = None
                 self.fw_blobs = None
                 self.assembled = False
                 self.metadata_erased = False
@@ -1847,6 +1866,11 @@ class TabletRuntime:
         self.persistent_stages = []
         self.progress_lost = False
         self.prepared = {}
+        self.prepared_esp_entries = []
+        self.prepared_esp_dirs = 0
+        self.preflight_esp_digest = None
+        self.previous_esp = None
+        self.previous_esp_digest = None
         self.fw_blobs = None
         self.lock_failure = None
         self._rollback_clean = False
@@ -2150,6 +2174,47 @@ class TabletRuntime:
                     self.prepared[name] = (source.replace(prepared / name), file_sha256(prepared / name))
                 self.prepared_manifest = manifest
                 self.prepared_inputs = {key: file_sha256(path) for key, path in boot_files.items()}
+                esp_entries = []
+                esp_dirs = 0
+                boot_efi_dir = stage / "boot/EFI"
+                if boot_efi_dir.is_dir():
+                    for item in boot_efi_dir.rglob("*"):
+                        if item.is_dir():
+                            esp_dirs += 1
+                        elif item.is_file():
+                            esp_entries.append((item.stat().st_size, file_sha256(item)))
+                unixnu_toml = stage / "boot/unixnu.toml"
+                if unixnu_toml.is_file():
+                    esp_entries.append((unixnu_toml.stat().st_size, file_sha256(unixnu_toml)))
+                fw_extra = sum(len(blob) for blob in self.fw_blobs.values()) if self.fw_blobs else 0
+                esp_entries.append((len(adt_raw) + fw_extra, None))
+                vroot_policy = self.cache / "root-policies.bin"
+                if vroot_policy.is_file():
+                    esp_entries.append((vroot_policy.stat().st_size, file_sha256(vroot_policy)))
+                self.prepared_esp_entries = esp_entries
+                self.prepared_esp_dirs = esp_dirs
+
+    def _estimate_reinstall_esp_free_bytes(self, esp_snapshot):
+        """Estimate reclaimable bytes needed in `esp_snapshot` before any destructive reinstall write."""
+        entries = list(getattr(self, "prepared_esp_entries", ()))
+        for name in ("kernel.macho", "trustcache", "addon.bin"):
+            item = self.prepared.get(name)
+            if item:
+                path, digest = item
+                if Path(path).is_file():
+                    entries.append((Path(path).stat().st_size, digest))
+        if self.backup and Path(self.backup).is_dir():
+            for item in Path(self.backup).iterdir():
+                if item.is_file():
+                    entries.append((item.stat().st_size, file_sha256(item)))
+        # Reserve headroom for stage_boot_backup(slot, esp) (4 GPT/boot-LUN sector-*.bin files,
+        # ~40-72 KiB total) and minor ADT property/RTC header growth before _apply() runs.
+        entries.extend([(24 * 1024, None)] * 4)
+        # Reserve clusters for EFI, EFI/UniXNU[/Payloads], EFI/CAIHONG[/backup[/boot-lun-gpt]]
+        # plus any subdirectories carried by the release boot archive.
+        dir_clusters = max(8, int(getattr(self, "prepared_esp_dirs", 0)) + 8)
+        return esp_publish.estimate_required_free_bytes(
+            esp_snapshot, entries, dir_clusters=dir_clusters)
 
     def prepare_storage(self, *, check_boot_inputs: bool = False):
         """收到第一份大镜像前完成全部发布包、签名组件、设备树内存图与引导输入核验，避免因缺少安装依赖提前缩容或改写数据。"""
@@ -2168,6 +2233,12 @@ class TabletRuntime:
                 partition_bytes=original)
             if not volume.total_bytes <= target <= original:
                 raise f2fs_shrink.F2fsShrinkError("预缩容容量与目标分区不符")
+        if self.action == "reinstall" and isinstance(self.disk, LocalDisk):
+            esp_snapshot = self.work / "boot.fat"
+            if esp_snapshot.is_file():
+                required_free = self._estimate_reinstall_esp_free_bytes(esp_snapshot)
+                esp_publish.preflight_volume(esp_snapshot, required_free_bytes=required_free)
+                self.preflight_esp_digest = file_sha256(esp_snapshot)
         self._unlock()
         if self.action == "install" and self.keep_android_data and self.pre_shrunk_volume is None:
             target = self.after.userdata.size_bytes
@@ -2322,13 +2393,14 @@ class TabletRuntime:
                     local(name, current)
 
             assemble.run_assembly(plan, runner=step)
-            if not install:
+            if self.action in ("upgrade", "reinstall"):
                 # Preserve the already verified dump without a second 1 GiB
                 # copy. Publishing replaces boot.fat with a different inode.
                 if isinstance(self.disk, LocalDisk):
                     self.disk.check_update_mapping(self.before)
-                    policy = root_policy.load(local.stage / "root.vroot", check_tables=False)
-                    root_policy.check_windows(self.disk.node("unixnu-root"), policy, verify_images=True)
+                    if self.action == "upgrade":
+                        policy = root_policy.load(local.stage / "root.vroot", check_tables=False)
+                        root_policy.check_windows(self.disk.node("unixnu-root"), policy, verify_images=True)
                 self.previous_esp = self.work / "previous-esp.fat"
                 os.link(self.work / "boot.fat", self.previous_esp)
                 self.previous_esp_digest = file_sha256(self.previous_esp)
@@ -2358,6 +2430,8 @@ class TabletRuntime:
         # A digest of the FAT image alone does not prove the backup is readable.
         if isinstance(self.disk, LocalDisk):
             self.disk.stage_boot_backup(self.slot, esp)
+            if self.action in ("upgrade", "reinstall"):
+                esp_publish.prepare(self.previous_esp, esp)
             _verify_esp_backup(esp, self.backup, self.slot)
         self.hashes = {p.name: file_sha256(p) for p in (boot, esp)}
         self.assembled = True
@@ -2368,6 +2442,19 @@ class TabletRuntime:
             raise ValueError("请先完成组装")
         self.windows.close()
         self.disk.require_recovery()
+        if self.action == "reinstall" and isinstance(self.disk, LocalDisk):
+            esp_snapshot = self.work / "boot.fat"
+            if self.previous_esp and self.previous_esp.is_file():
+                prev_digest = file_sha256(self.previous_esp)
+                if self.previous_esp_digest and prev_digest != self.previous_esp_digest:
+                    raise esp_publish.PreWriteValidationError("提交前旧 ESP 原件摘要已变化")
+                if self.preflight_esp_digest and prev_digest != self.preflight_esp_digest:
+                    raise esp_publish.PreWriteValidationError("提交前旧 ESP 与预检快照不一致")
+                if esp_snapshot.is_file():
+                    esp_publish.verify_staged_pair(self.previous_esp, esp_snapshot)
+            elif esp_snapshot.is_file():
+                required_free = self._estimate_reinstall_esp_free_bytes(esp_snapshot)
+                esp_publish.preflight_volume(esp_snapshot, required_free_bytes=required_free)
         self._unlock()
         opts = dict(execute=True, work=self.work / "transaction", backup=self.backup,
                     keep_android_data=self.keep_android_data, erase_userdata=not self.keep_android_data)
@@ -2396,9 +2483,15 @@ class TabletRuntime:
         boot = self.work / f"{boot_part}.img"
         if any(file_sha256(p) != self.hashes[p.name] for p in (esp, boot)):
             raise ValueError("待提交的启动镜像发生变化")
-        if self.action == "upgrade":
+        if self.action in ("upgrade", "reinstall"):
+            # Reinstall has already seeded macOS volumes. Only its boot
+            # publication belongs to this rollback set; never unlock the
+            # reboot guard for a partial reinstall of the OS or Data volume.
+            executor._verify_backup(self.disk, self.backup, self.device, self.before)
+            if self.disk.read_gpt() != executor._raw(self.before):
+                raise ValueError("提交启动镜像前 GPT 发生变化")
             retained = RUN / boot_slot.UNDO_DIR
-            self._record_stage("upgrade_start")
+            self._record_stage(self.action + "_start")
             try:
                 executor.cmd_update(self.disk, dict(opts, esp_image=esp, boot_image=boot, esp_preassembled=True,
                                                     prepare_undo=self._prepare_undo,
@@ -2416,34 +2509,13 @@ class TabletRuntime:
                 raise
             except Exception:
                 # 升级失败但已干净回滚（未保留 upgrade-undo 且无紧急阻断锁），待只读回锁核验通过后清除 install-pending。
-                if not retained.is_dir() and not (RUN / boot_slot.REBOOT_BLOCK).exists():
+                if self.action == "upgrade" and not retained.is_dir() and not (RUN / boot_slot.REBOOT_BLOCK).exists():
                     self._rollback_clean = True
                 raise
             if retained.is_dir():
                 self._drop_undo()
             boot_slot.clear_install_pending(root=RUN)
-            self._record_stage("upgrade_committed")
-            return
-        if self.action == "reinstall":
-            # 仅干净重装 macOS：不改写 GPT，不触碰 Android userdata/metadata，重新写入 ESP/NVRAM 与当前槽位引导。
-            guard = self.work / "guard.img"
-            nvram_part = self.after.by_name("macos_nvram")
-            boot_esp_part = self.after.by_name("unixnu-boot")
-            atomic_write(guard, boot_guard.initial_image(nvram_part.size_bytes))
-            _stage_partition(boot_esp_part, esp, self.hashes[esp.name])
-            _stage_partition(nvram_part, guard, file_sha256(guard))
-            self._record_stage("esp_and_nvram_staged")
-            _, original = executor._verify_backup(self.disk, self.backup, self.device, self.before)
-            if self.disk.read_gpt() != executor._raw(self.before):
-                raise ValueError("提交启动镜像前 GPT 发生变化")
-            _commit_boot(self.disk, boot, self.hashes[boot.name],
-                         self.backup / boot.name, original[boot.name], slot=self.slot)
-            self._record_stage("boot_committed")
-            if callable(getattr(self.disk, "mark_boot_slot_successful", None)):
-                self.disk.mark_boot_slot_successful(self.slot, backup_dir=self.backup)
-                self._record_stage("boot_slot_verified")
-            boot_slot.clear_install_pending(root=RUN)
-            self._record_stage("reinstall_committed")
+            self._record_stage(self.action + "_committed")
             return
         tx = executor._Transaction(self.disk, opts, "install", opts["work"])
         if tx.slot != self.slot:

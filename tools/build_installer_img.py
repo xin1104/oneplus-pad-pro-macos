@@ -33,7 +33,7 @@ UPSTREAM_LOCK = "pins/upstream-sources.lock.toml"
 # 只收录运行时依赖，避免把主机工具、工作记录和设备配置带进镜像。
 RUNTIME = {
     "installer": ("__init__", "_toml", "_zstd", "apple_inputs", "assemble", "baseline", "boot_guard", "boot_slot",
-                  "device_firmware", "executor", "f2fs_shrink", "host", "layout", "macos_online_update",
+                  "device_firmware", "esp_publish", "executor", "f2fs_shrink", "host", "layout", "macos_online_update",
                   "macos_seed", "maintenance",
                   "nvram_store", "prebuilt", "root_policy", "state",
                   "tablet_server", "tablet_setup", "usb_transport", "wizard_controller"),
@@ -41,6 +41,7 @@ RUNTIME = {
                 "stage_pad_dualmode", "build_pad_baa_compat", "build_pad_boot_switch", "build_pad_companion",
                 "build_pad_osk", "build_pad_wifi_service", "build_pad_powerd", "build_pad_torch",
                 "build_pad_rotated", "build_pad_audio_hal", "build_pad_video_service"),
+    "toolchain": ("macho_signature",),
     "tools": ("boot_hook", "apple_aea", "build_installer_img"),
 }
 HANDOFF_KEYS = {"pad.f2fs_shrunk", "pad.wifi_sha256", "pad.android_api", "pad.os_version", "pad.source_model",

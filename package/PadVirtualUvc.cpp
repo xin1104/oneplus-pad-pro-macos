@@ -20,6 +20,7 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <string.h>
+#include <sys/errno.h>
 #include "OriginalUsbUvcABI.h"
 #include "PadCamera.h"
 
@@ -276,6 +277,8 @@ struct QueuedReq {
     void     *pipe = nullptr;
     uint32_t  camIdx = 0;
     bool      isBulk = false;
+    bool      newSession = false;
+    IOWorkLoop *workLoop = nullptr;
 };
 
 constexpr size_t kMaxQueue = 64;
@@ -364,6 +367,12 @@ public:
     IOLock          *qLock = nullptr;
     QueuedReq        queue[kMaxQueue]{};
     size_t           qCount = 0;
+    // One consumer and one partial YUY2 frame. qLock protects both the
+    // session marker and ownership of the worker's dequeued request.
+    void            *bulkPipe = nullptr;
+    uint32_t         bulkCam = kOpdCamCount;
+    QueuedReq       *inFlight = nullptr;
+    bool             pipesSuspended = false;
     void            *ctrlDoneQ[kMaxQueue]{};
     size_t           ctrlDoneCnt = 0;
     bool             ctrlThreadRunning = false;
@@ -544,6 +553,7 @@ public:
     IOReturn HC_DESTROY_DEVICE(IOService *dev) override {
         for (uint32_t i = 0; i < kOpdCamCount; ++i) {
             if (devByCam[i] == dev) {
+                abortPipeReqs(nullptr, kIOReturnAborted, i);
                 devByCam[i] = nullptr;
                 opd2404_camera_stream_close(i);
             }
@@ -748,8 +758,13 @@ public:
         }
 
         const bool isBulk = (epAddr == 0x81u);
+        IOWorkLoop *wl = dev ? dev->getWorkLoop() : this->getWorkLoop();
 
         IOLockLock(qLock);
+        if (streamerStop || (isBulk && pipesSuspended)) {
+            IOLockUnlock(qLock);
+            return kIOReturnNotReady;
+        }
         if (qCount >= kMaxQueue) {
             IOLockUnlock(qLock);
             uvc_req_set_status(req, kIOReturnNoResources);
@@ -757,40 +772,45 @@ public:
             uvc_req_complete(req);
             return kIOReturnSuccess;
         }
-        queue[qCount++] = QueuedReq{req, pipe, camIdx, isBulk};
+        // Do not accept an IO until it has a consumer. A failed allocation
+        // or thread launch must not strand requests waiting for another IO.
+        if (isBulk && !streamerRunning) {
+            if (!yuy2Buf) yuy2Buf = static_cast<uint8_t *>(IOMallocData(kUvcFrameBytes));
+            thread_t thr = nullptr;
+            if (!yuy2Buf || kernel_thread_start(bulkStreamerEntry, this, &thr) != KERN_SUCCESS) {
+                IOLockUnlock(qLock);
+                return kIOReturnNoResources;
+            }
+            thread_deallocate(thr);
+            streamerRunning = true;
+        }
+        queue[qCount++] = QueuedReq{req, pipe, camIdx, isBulk, false, wl};
         if (isBulk) {
             gUvcStats.bulkReqs++;
             IOLockWakeup(qLock, &qCount, false);
         }
-        bool needStartThread = isBulk && !streamerRunning;
-        if (needStartThread) {
-            streamerRunning = true;
-            streamerStop = false;
-        }
         IOLockUnlock(qLock);
-
-        if (needStartThread) {
-            thread_t thr = nullptr;
-            if (kernel_thread_start(bulkStreamerEntry, this, &thr) == KERN_SUCCESS) {
-                thread_deallocate(thr);
-            } else {
-                IOLockLock(qLock);
-                streamerRunning = false;
-                IOLockWakeup(qLock, &streamerRunning, false);
-                IOLockUnlock(qLock);
-            }
-        }
         return kIOReturnSuccess;
     }
 
-    void abortPipeReqs(void *pipe, IOReturn status) {
-        void *toAbort[kMaxQueue];
+    void abortPipeReqs(void *pipe, IOReturn status, uint32_t cam = kOpdCamCount) {
+        void *toAbort[kMaxQueue + 1];
         size_t nAbort = 0;
 
         IOLockLock(qLock);
+        auto matches = [pipe, cam](void *p, uint32_t idx) {
+            return (!pipe || p == pipe) && (cam == kOpdCamCount || idx == cam);
+        };
+        // Clear even for an empty queue. A new pipe may have the exact
+        // address of the old one by the time the streamer runs again.
+        if (matches(bulkPipe, bulkCam)) bulkPipe = nullptr;
+        if (inFlight && matches(inFlight->pipe, inFlight->camIdx)) {
+            toAbort[nAbort++] = inFlight->req;
+            inFlight = nullptr;
+        }
         size_t dst = 0;
         for (size_t i = 0; i < qCount; ++i) {
-            if (!pipe || queue[i].pipe == pipe) {
+            if (matches(queue[i].pipe, queue[i].camIdx)) {
                 toAbort[nAbort++] = queue[i].req;
             } else {
                 queue[dst++] = queue[i];
@@ -824,8 +844,22 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn HC_CLEAR_PIPE_STALL_GATED(void *) override { return kIOReturnSuccess; }
-    IOReturn HC_SUSPEND_PIPES_GATED(void *) override { return kIOReturnSuccess; }
-    IOReturn HC_RESUME_PIPES_GATED(void *) override { return kIOReturnSuccess; }
+    IOReturn HC_SUSPEND_PIPES_GATED(void *) override {
+        // The ABI exposes an opaque argument, not a typed individual pipe.
+        // Both ports share the single hardware capture engine.
+        IOLockLock(qLock);
+        pipesSuspended = true;
+        IOLockWakeup(qLock, &qCount, false);
+        IOLockUnlock(qLock);
+        abortPipeReqs(nullptr, kIOReturnAborted);
+        return kIOReturnSuccess;
+    }
+    IOReturn HC_RESUME_PIPES_GATED(void *) override {
+        IOLockLock(qLock);
+        pipesSuspended = false;
+        IOLockUnlock(qLock);
+        return kIOReturnSuccess;
+    }
     IOReturn HC_ADJUST_PIPE_GATED(void *, void *) override { return kIOReturnSuccess; }
     IOReturn HC_CLOSE_PIPE_GATED(void *pipe) override {
         abortPipeReqs(pipe, kIOReturnAborted);
@@ -850,6 +884,13 @@ public:
         for (size_t i = 0; i < qCount; ++i) {
             if (queue[i].isBulk) {
                 out = queue[i];
+                out.newSession = bulkPipe != out.pipe || bulkCam != out.camIdx;
+                bulkPipe = out.pipe;
+                bulkCam = out.camIdx;
+                inFlight = &out;
+                // Abort can finish and recycle req during open/grab. Keep
+                // only the workloop alive until the synchronous action returns.
+                if (out.workLoop) out.workLoop->retain();
                 for (size_t j = i + 1; j < qCount; ++j) queue[j - 1] = queue[j];
                 --qCount;
                 return true;
@@ -858,21 +899,82 @@ public:
         return false;
     }
 
+    struct BulkCompletion {
+        PadVirtualUvcController *owner;
+        QueuedReq &qr;
+        uint32_t &frameOff;
+        uint8_t fid;
+        uint32_t framePts;
+        bool grabOk;
+    };
+
+    static IOReturn completeBulkAction(OSObject *, void *arg, void *, void *, void *) {
+        auto &done = *static_cast<BulkCompletion *>(arg);
+        auto *owner = done.owner;
+        // The queue lock is never held across runAction or completion.
+        // A cancellation owns the request immediately, even while this
+        // action waits for the gate. Never dereference a detached request.
+        IOLockLock(owner->qLock);
+        if (owner->inFlight != &done.qr) {
+            IOLockUnlock(owner->qLock);
+            return kIOReturnSuccess;
+        }
+        owner->inFlight = nullptr;
+        owner->writeBulkLocked(done);
+        IOLockUnlock(owner->qLock);
+        uvc_req_complete(done.qr.req);
+        return kIOReturnSuccess;
+    }
+
+    void writeBulkLocked(BulkCompletion &done) {
+        const auto &qr = done.qr;
+        uint32_t &frameOff = done.frameOff;
+        const uint8_t fid = done.fid;
+        const uint32_t framePts = done.framePts;
+        const bool grabOk = done.grabOk && !streamerStop && !pipesSuspended;
+        IOMemoryDescriptor *buf = uvc_req_get_buffer(qr.req);
+        const uint32_t requested = uvc_req_get_io_length(qr.req);
+        const uint32_t reqLen = requested < kUvcMaxPayload ? requested : kUvcMaxPayload;
+        const uint32_t maxChunk = (reqLen > 12u) ? (reqLen - 12u) : 0u;
+        const uint32_t rem = (frameOff < kUvcFrameBytes) ? (kUvcFrameBytes - frameOff) : 0u;
+        const uint32_t payload = rem < maxChunk ? rem : maxChunk;
+        const bool isEof = (frameOff + payload >= kUvcFrameBytes);
+
+        uint8_t hdr[12]{};
+        hdr[0] = 12u;
+        hdr[1] = uint8_t((fid & 1u) | 0x80u | 0x04u | 0x08u | (isEof ? 0x02u : 0x00u));
+        memcpy(hdr + 2, &framePts, 4);
+        memcpy(hdr + 6, &framePts, 4);
+        const uint16_t sof = uint16_t((nowMicroframes() >> 3) & 0x7ffu);
+        memcpy(hdr + 10, &sof, 2);
+
+        uint32_t xfer = 0;
+        IOReturn xferStatus = kIOReturnIOError;
+        if (grabOk && buf && reqLen > 12u && buf->getLength() >= static_cast<IOByteCount>(12u + payload)) {
+            const IOByteCount wroteHdr = buf->writeBytes(0, hdr, 12u);
+            const IOByteCount wroteBody = (payload > 0)
+                ? buf->writeBytes(12u, yuy2Buf + frameOff, payload)
+                : 0u;
+            if (wroteHdr == 12u && wroteBody == payload) {
+                xfer = 12u + payload;
+                frameOff += payload;
+                if (isEof) gUvcStats.bulkFramesSent++;
+                xferStatus = kIOReturnSuccess;
+            }
+        }
+
+        uvc_req_set_status(qr.req, xferStatus);
+        uvc_req_set_bytes_transferred(qr.req, xfer);
+        uvc_req_set_timestamp(qr.req, mach_absolute_time());
+        if (xferStatus != kIOReturnSuccess) frameOff = kUvcFrameBytes;
+    }
+
     static void bulkStreamerEntry(void *arg, wait_result_t) {
         static_cast<PadVirtualUvcController *>(arg)->bulkStreamerLoop();
         thread_terminate(current_thread());
     }
 
     void bulkStreamerLoop() {
-        if (!yuy2Buf) yuy2Buf = static_cast<uint8_t *>(IOMallocData(kUvcFrameBytes));
-        if (!yuy2Buf) {
-            IOLockLock(qLock);
-            streamerRunning = false;
-            IOLockWakeup(qLock, &streamerRunning, false);
-            IOLockUnlock(qLock);
-            return;
-        }
-
         uint32_t openCam = UINT32_MAX;
         uint32_t frameOff = kUvcFrameBytes; // force grab on first Bulk request
         uint32_t lastSeq = 0;
@@ -889,7 +991,8 @@ public:
             while (!streamerStop && !popBulkReqLocked(qr)) {
                 if (openCam >= kOpdCamCount) {
                     IOLockSleep(qLock, &qCount, THREAD_UNINT);
-                } else if (IOLockSleepDeadline(qLock, &qCount, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+                } else if (pipesSuspended ||
+                           IOLockSleepDeadline(qLock, &qCount, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
                     IOLockUnlock(qLock);
                     opd2404_camera_stream_close(openCam);
                     gUvcStats.streamCloses++;
@@ -901,6 +1004,9 @@ public:
             IOLockUnlock(qLock);
             if (stopping) break;
 
+            // Keep lastSeq while the sensor stays open, even when a grab
+            // was cancelled. A timeout must not re-stamp the previous image.
+            if (qr.newSession) frameOff = kUvcFrameBytes;
             if (openCam != qr.camIdx) {
                 if (openCam < kOpdCamCount) {
                     opd2404_camera_stream_close(openCam);
@@ -921,6 +1027,9 @@ public:
                 // Grab next debayered 1280x720 YUY2 frame from SM8650 CamSS
                 const int grabRc = opd2404_camera_stream_grab_yuy2(openCam, yuy2Buf, &lastSeq);
                 if (grabRc != 0) {
+                    // A device teardown or diagnostic can independently close
+                    // the sensor. Retry open on the next request in that case.
+                    if (grabRc == ENODEV) openCam = UINT32_MAX;
                     grabOk = false;
                 }
                 if (grabOk) {
@@ -932,40 +1041,13 @@ public:
                 }
             }
 
-            IOMemoryDescriptor *buf = uvc_req_get_buffer(qr.req);
-            const uint32_t reqLen = uvc_req_get_io_length(qr.req);
-            const uint32_t maxChunk = (reqLen > 12u) ? (reqLen - 12u) : 0u;
-            const uint32_t rem = (frameOff < kUvcFrameBytes) ? (kUvcFrameBytes - frameOff) : 0u;
-            const uint32_t payload = rem < maxChunk ? rem : maxChunk;
-            const bool isEof = (frameOff + payload >= kUvcFrameBytes);
-
-            uint8_t hdr[12]{};
-            hdr[0] = 12u;
-            hdr[1] = uint8_t((fid & 1u) | 0x80u | 0x04u | 0x08u | (isEof ? 0x02u : 0x00u));
-            memcpy(hdr + 2, &framePts, 4);
-            memcpy(hdr + 6, &framePts, 4);
-            const uint16_t sof = uint16_t((nowMicroframes() >> 3) & 0x7ffu);
-            memcpy(hdr + 10, &sof, 2);
-
-            uint32_t xfer = 0;
-            IOReturn xferStatus = kIOReturnIOError;
-            if (grabOk && buf && reqLen >= 12u && buf->getLength() >= static_cast<IOByteCount>(12u + payload)) {
-                const IOByteCount wroteHdr = buf->writeBytes(0, hdr, 12u);
-                const IOByteCount wroteBody = (payload > 0)
-                    ? buf->writeBytes(12u, yuy2Buf + frameOff, payload)
-                    : 0u;
-                if (wroteHdr == 12u && wroteBody == payload) {
-                    xfer = 12u + payload;
-                    frameOff += payload;
-                    if (isEof) gUvcStats.bulkFramesSent++;
-                    xferStatus = kIOReturnSuccess;
-                }
+            BulkCompletion done{this, qr, frameOff, fid, framePts, grabOk};
+            if (!qr.workLoop ||
+                qr.workLoop->runAction(completeBulkAction, this, &done) != kIOReturnSuccess) {
+                if (qr.workLoop) done.grabOk = false;
+                completeBulkAction(this, &done, nullptr, nullptr, nullptr);
             }
-
-            uvc_req_set_status(qr.req, xferStatus);
-            uvc_req_set_bytes_transferred(qr.req, xfer);
-            uvc_req_set_timestamp(qr.req, mach_absolute_time());
-            completeReqOnWorkLoop(qr.req);
+            if (qr.workLoop) qr.workLoop->release();
         }
 
         if (openCam < kOpdCamCount) {

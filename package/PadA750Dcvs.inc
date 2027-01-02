@@ -24,6 +24,8 @@ static uint32_t padDcvsRanStably;
 static uint32_t padDcvsLastFailStage, padDcvsLastFailLevel, padDcvsLastFailBusVote;
 static uint32_t padDcvsLastFailStatus, padDcvsLastFailError;
 static uint64_t padDcvsHfiTotalSent;
+static uint32_t padDcvsTicks, padVoteAckWithoutIrq;
+static uint32_t padVoteFirstFailure, padVoteFirstFwError;
 static uint64_t padDcvsLastSampleAbs;
 static uint64_t padTotalObservedNs, padTotalGpuBusyNs;
 static uint64_t padPendingInputWake;
@@ -71,24 +73,56 @@ extern "C" volatile uint32_t native_adreno_unstick[15];
 
 static uint32_t padGpuParked, padGpuParks, padGpuSleepRequest, padGpuProxyErrors;
 
+// padRestartA750Gpu permanently holds OOB_GPU after disabling IFPC. Never
+// release that hold from PM or race the reset owner with another OOB request.
+static bool padGpuCanCollapse()
+{
+    return !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&padA750ResetOobHeld, __ATOMIC_ACQUIRE);
+}
+
+static bool padGpuResumeReady()
+{
+    if (__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) return false;
+    if (__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE)) return true;
+    // With IFPC enabled at startup but inactive now, only the reset owner
+    // can establish the permanent hold. A boot without IFPC holds it already.
+    if (__atomic_load_n(&padA750IfpcState, __ATOMIC_ACQUIRE) == 2u &&
+        !__atomic_load_n(&padA750ResetOobHeld, __ATOMIC_ACQUIRE)) return false;
+    // padA750HfiHealthy() may clear interrupt status. PM only consumes the
+    // owner's health indication and observes the live power and fence bits.
+    return !__atomic_load_n(&padA750HfiPrevUnhealthy, __ATOMIC_ACQUIRE) && padA750GxAwakeRaw() &&
+           !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE);
+}
+
 extern "C" bool opd2404_gpu_sleep_ready()
 {
     if (!padA750GraphicsLive) return true;
+    if (!padGpuCanCollapse()) return false;
     const uint32_t state = __atomic_load_n(&padDcvsState, __ATOMIC_SEQ_CST);
     const bool govInactive = (state != 1u && state != 2u && state != 3u);
     if (govInactive) {
-        return padA750IdleSnapshot(true);
+        return padA750IdleSnapshot(false);
     }
     const bool govParked = __atomic_load_n(&padGpuParked, __ATOMIC_SEQ_CST) != 0u;
     return govParked &&
            !__atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST) &&
            !__atomic_load_n(&padPendingInputWake, __ATOMIC_SEQ_CST) &&
-           !__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST) && padA750IdleSnapshot(true);
+           !__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST) && padA750IdleSnapshot(false);
 }
 
 extern "C" bool opd2404_gpu_system_sleep(bool sleep)
 {
-    if (!padA750GraphicsLive) return true;
+    if (!padA750GraphicsLive) {
+        __atomic_store_n(&padGpuSleepRequest, 0u, __ATOMIC_SEQ_CST);
+        return true;
+    }
+    if (sleep && !padGpuCanCollapse()) {
+        __atomic_store_n(&padGpuSleepRequest, 0u, __ATOMIC_SEQ_CST);
+        thread_wakeup(event_t(&padGovernorArmed));
+        return false;
+    }
     __atomic_store_n(&padGpuSleepRequest, sleep ? 1u : 0u, __ATOMIC_SEQ_CST);
     if (!sleep) {
         const uint32_t st = __atomic_load_n(&padDcvsState, __ATOMIC_SEQ_CST);
@@ -97,12 +131,8 @@ extern "C" bool opd2404_gpu_system_sleep(bool sleep)
             __atomic_store_n(&padPendingDisplayWait, mach_absolute_time(), __ATOMIC_SEQ_CST);
         }
         thread_wakeup(event_t(&padGovernorArmed));
-        // If post-reset OOB_GPU was released for deep sleep, wait briefly for the
-        // governor thread to re-acquire OOB_GPU before display/GPU resumes submits.
-        for (unsigned i = 0; i < 200u && __atomic_load_n(&padA750ResetOobSleeping, __ATOMIC_ACQUIRE) != 0u; ++i) {
-            IOSleep(1);
-        }
-        return true;
+        for (unsigned i = 0; i < 200u && !padGpuResumeReady(); ++i) IOSleep(1);
+        return padGpuResumeReady();
     }
     // This runs on the PM workloop with interrupts enabled. Leave HFI to
     // its single owner. The boot CPU will check both rings again at freeze.
@@ -125,35 +155,18 @@ extern "C" bool opd2404_gpu_system_sleep(bool sleep)
         // The last frame can still be draining into IFPC during governor backoff.
         IOSleep(5);
     }
-    return opd2404_gpu_sleep_ready();
+    if (opd2404_gpu_sleep_ready()) return true;
+    // Cancel even for callers that never get a WillNotSleep notification.
+    __atomic_store_n(&padGpuSleepRequest, 0u, __ATOMIC_SEQ_CST);
+    thread_wakeup(event_t(&padGovernorArmed));
+    return false;
 }
 
 static bool padParkGpuGovernor(bool forSystemSleep)
 {
-    if (!padA750IdleSnapshot(forSystemSleep)) return false;
-    const bool releaseResetOob = forSystemSleep &&
-        !__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) &&
-        __atomic_load_n(&padA750ResetOobHeld, __ATOMIC_ACQUIRE) != 0u;
-    bool oobCleared = false;
-    if (releaseResetOob) {
-        __atomic_store_n(&padA750ResetOobSleeping, 1u, __ATOMIC_RELEASE);
-        padA750OobGpuClear();
-        __atomic_store_n(&padA750ResetOobHeld, 0u, __ATOMIC_RELEASE);
-        oobCleared = true;
-    }
-    auto restoreResetOob = [&]() {
-        if (!oobCleared) return;
-        if (padA750HfiHealthy() && padA750OobGpuSet()) {
-            __atomic_store_n(&padA750ResetOobHeld, 1u, __ATOMIC_RELEASE);
-        } else {
-            IOLog("OPD2404 A750: failed to re-acquire post-reset OOB_GPU after sleep\n");
-        }
-        __atomic_store_n(&padA750ResetOobSleeping, 0u, __ATOMIC_RELEASE);
-        oobCleared = false;
-    };
+    if ((forSystemSleep && !padGpuCanCollapse()) || !padA750IdleSnapshot(false)) return false;
     if (!opd2404_rpmh_gpu_vote(0x40u)) {
         __atomic_add_fetch(&padGpuProxyErrors, 1u, __ATOMIC_RELAXED);
-        restoreResetOob();
         return false;
     }
     // Register first, then publish and recheck pending work. This pairs
@@ -167,11 +180,11 @@ static bool padParkGpuGovernor(bool forSystemSleep)
         }
         __atomic_store_n(&padGovernorArmed, 1u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&padGpuParked, 1u, __ATOMIC_SEQ_CST);
-        const bool hasWakeWork = sleepReq
-            ? (__atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST) != 0u || !padA750IdleSnapshot(true))
-            : (__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST) != 0u ||
-               __atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST) != 0u ||
-               __atomic_load_n(&padPendingInputWake, __ATOMIC_SEQ_CST) != 0u || !padA750IdleSnapshot(false));
+        const bool hasWakeWork = (forSystemSleep && !sleepReq) ||
+            __atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST) != 0u ||
+            (!sleepReq && (__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST) != 0u ||
+                           __atomic_load_n(&padPendingInputWake, __ATOMIC_SEQ_CST) != 0u)) ||
+            !padA750IdleSnapshot(false);
         if (hasWakeWork) {
             clear_wait(current_thread(), THREAD_AWAKENED);
         } else {
@@ -184,7 +197,6 @@ static bool padParkGpuGovernor(bool forSystemSleep)
     }
     if (!opd2404_rpmh_gpu_vote(0x80u))
         __atomic_add_fetch(&padGpuProxyErrors, 1u, __ATOMIC_RELAXED);
-    restoreResetOob();
     return slept;
 }
 
@@ -292,6 +304,12 @@ static bool padSerializeGovernor(void *, void *, OSSerialize *serializer)
     const struct { const char *name; uint64_t value; } fields[] = {
         {"DisplayWakeEnabled", uint64_t(__atomic_load_n(&opd2404_gpu_display_wake, __ATOMIC_RELAXED))},
         {"DcvsState", __atomic_load_n(&padDcvsState, __ATOMIC_RELAXED)},
+        {"GovernorTicks", __atomic_load_n(&padDcvsTicks, __ATOMIC_RELAXED)},
+        {"InvalidBusySamples", __atomic_load_n(&padInvalidBusySamples, __ATOMIC_RELAXED)},
+        {"InvalidSensors", __atomic_load_n(&padInvalidSensors, __ATOMIC_RELAXED)},
+        {"VoteAckWithoutIrq", __atomic_load_n(&padVoteAckWithoutIrq, __ATOMIC_RELAXED)},
+        {"FirstVoteFailure", __atomic_load_n(&padVoteFirstFailure, __ATOMIC_ACQUIRE)},
+        {"FirstVoteFwError", __atomic_load_n(&padVoteFirstFwError, __ATOMIC_RELAXED)},
         {"DcvsRestarts", __atomic_load_n(&padDcvsRestarts, __ATOMIC_RELAXED)},
         {"DcvsExitReason", __atomic_load_n(&padDcvsExitReason, __ATOMIC_RELAXED)},
         {"DcvsVoteFails", __atomic_load_n(&padDcvsVoteFails, __ATOMIC_RELAXED)},
@@ -744,8 +762,14 @@ static bool padGpuVote(unsigned level, uint32_t measuredMBps = 0, bool boostIb =
     const uint32_t vote[] = {1, level, busVote};
     uint32_t header = 0, error = 0;
     __atomic_add_fetch(&padDcvsHfiTotalSent, 1ull, __ATOMIC_RELAXED);
-    const auto rc = padA750HfiExchange(30, vote, 3, header, error);
+    const auto rc = padA750HfiExchange(30, vote, 3, header, error, nullptr, &padVoteAckWithoutIrq);
     if (rc != AdrenoHfiSuccess || error) {
+        // The governor is the only writer. Retain the first cause across retries.
+        if (!__atomic_load_n(&padVoteFirstFailure, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&padVoteFirstFwError, error, __ATOMIC_RELAXED);
+            __atomic_store_n(&padVoteFirstFailure, uint32_t(rc == AdrenoHfiSuccess ?
+                             AdrenoHfiFirmwareError : rc), __ATOMIC_RELEASE);
+        }
         recordFail(3u, busVote, uint32_t(rc), error);
         return false;
     }
@@ -953,6 +977,7 @@ static void padGovernA750()
             __atomic_store_n(&padDcvsExitReason, 3u, __ATOMIC_RELAXED);
             break;
         }
+        __atomic_add_fetch(&padDcvsTicks, 1u, __ATOMIC_RELAXED);
         const uint64_t firstHint = __atomic_exchange_n(&padPendingDisplayWait, uint64_t(0), __ATOMIC_ACQ_REL);
         const uint64_t submitWake = __atomic_exchange_n(&padPendingSubmitWake, uint64_t(0), __ATOMIC_ACQ_REL);
         const uint64_t inputWake = __atomic_exchange_n(&padPendingInputWake, uint64_t(0), __ATOMIC_ACQ_REL);

@@ -102,6 +102,11 @@ struct Pen {
     void leaveRange() { ++leaveCount; }
 } device, *panelPen = &device;
 """ + "\n".join(functions) + r"""
+#ifdef __APPLE__
+// Mach-O needs definitions for the optional board hooks in this standalone binary.
+void opd2404_panel_pen_activity(bool) {}
+bool opd2404_dp_is_ready() { return true; }
+#endif
 static void send(int x, int y, int expectedX, int expectedY, int expectedPtrX, int expectedPtrY, int tx, int ty) {
     // 编码为 NT36532 原生竖向坐标，笔压为 1，横屏倾角为 (15, -20)。
     const int rawX = 21199 - y, rawY = x;
