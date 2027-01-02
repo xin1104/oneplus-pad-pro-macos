@@ -229,3 +229,26 @@ extern "C" bool opd2404_ufs_sleep_park () {
 extern "C" bool opd2404_ufs_sleep_unpark () {
   return padUfsUnpark (&gPadPark, padParkAction, nullptr);
 }
+
+// M1/M2/M3 S2idle keeps the controller, ICE, clocks and mappings powered.
+// The final owner may hold/drain/sync, but must never send Hibern8 or gate clocks.
+extern "C" bool opd2404_m1_ufs(bool hold) {
+  if (hold) {
+    if (__atomic_load_n(&gPadUfsHold, __ATOMIC_ACQUIRE) != 0U) return false;
+    if (!padParkAction (nullptr, PadHold)) return false;
+    if (padParkAction (nullptr, PadDrain)) {
+      if (padParkAction (nullptr, PadSync10)) return true;
+      // An unconfirmed direct command may still own slot zero. Never
+      // allow a writer to reuse its descriptor after an ambiguous timeout.
+      (void)padParkAction (nullptr, PadQuarantine);
+      return false;
+    }
+  } else if (__atomic_load_n(&gPadUfsHold, __ATOMIC_ACQUIRE) == 0U) {
+    return false;
+  }
+  if (!padParkAction (nullptr, PadThaw)) {
+    (void)padParkAction (nullptr, PadQuarantine);
+    return false;
+  }
+  return !hold;
+}

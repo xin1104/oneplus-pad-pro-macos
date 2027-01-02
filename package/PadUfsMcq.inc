@@ -104,10 +104,12 @@ static int padMcqSlotFromUcdPhys (uint64_t ucdPa, uint8_t tagHint)
 {
   // O(1) verified hint fast-path avoids linear scanning up to 32 slots inside
   // the IRQ-disabled cqLock on every UFS completion (767k+ IRQs / 174k+ polls).
-  if (tagHint < gSlotCount && gSlotGeom[tagHint].ucdPhys == ucdPa) {
+  const unsigned count = gSlotCount;
+  if (count > kSlots) return -1;
+  if (tagHint < count && gSlotGeom[tagHint].ucdPhys == ucdPa) {
     return static_cast<int> (tagHint);
   }
-  for (unsigned s = 0; s < gSlotCount; ++s) {
+  for (unsigned s = 0; s < count; ++s) {
     if (gSlotGeom[s].ucdPhys == ucdPa) return static_cast<int> (s);
   }
   return -1;
@@ -136,7 +138,7 @@ static unsigned padMcqDrainCq (PadMcqHwQueue &hwq, bool fromIrq)
       if (!rawAddr) continue;
       const uint64_t ucdPa = rawAddr & ~0x7fULL;
       const int slotIdx = padMcqSlotFromUcdPhys (ucdPa, tagHint);
-      if (slotIdx < 0) {
+      if (slotIdx < 0 || static_cast<unsigned> (slotIdx) >= kSlots) {
         __atomic_fetch_add (&gPadMcq.unknownCqe, 1, __ATOMIC_RELAXED);
         continue;
       }
@@ -252,8 +254,9 @@ extern "C" uint32_t padMcqPollSlot (unsigned slotIdx)
 {
   if (slotIdx >= kSlots) return 0;
   if (!padMcqSlotPollBusy (slotIdx)) return 0;
-  // In panic or polling mode, actively drain our queue's CQ; in IRQ mode just re-read active/completing masks.
-  if (!hostInterruptMode ()) {
+  // A reset owner may miss an IRQ on its reserved slot. The CQ lock serializes
+  // the drain with a late interrupt. Other IRQ users still honor both masks.
+  if (!hostInterruptMode () || padUfsResetOwner ()) {
     PadUfsRegsGate gate (kPadGateShared);
     if (gate.open && padMcqActive ()) (void) padMcqDrainCq (gPadMcq.q[slotIdx & (kPadMcqQueues - 1U)], false);
   }

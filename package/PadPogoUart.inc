@@ -324,10 +324,16 @@ static void pogoReleasePad(IOService *kb, PadPogoTrackpad &pad)
 {
     if (pad.count || pad.buttons) {
         opd2404_pogo_set_pad_releasing(kb, true);
-        (void)pad.submit(kb, nullptr, 0, 0);
+        const bool released = pad.submit(kb, nullptr, 0, 0);
         opd2404_pogo_set_pad_releasing(kb, false);
+        if (!released) return;
     }
     pad = {};
+}
+
+extern "C" bool opd2404_pogo_wireless_pad_pending(void)
+{
+    return pogoWirelessPad.pendingRelease() || pogoWirelessPad.count != 0 || pogoWirelessPad.buttons != 0;
 }
 
 extern "C" void opd2404_pogo_wireless_pad_update(IOService *kb, const uint8_t *buf, size_t len)
@@ -646,6 +652,8 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                             keyboard = opd2404_pogo_attach(provider, se, dir, rx.frame + 5, rx.frame[4]);
                             if (keyboard) {
                                 POGO_COUNT(attaches);
+                                // Retry a failed detach before publishing the new input endpoint.
+                                if (pad.pendingRelease()) pogoReleasePad(keyboard, pad);
                                 if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) {
                                     IOLockLock(l);
                                     pogoActiveKeyboard = keyboard;
@@ -660,10 +668,15 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                             const uint64_t injectTicks = __atomic_load_n(&pogoLastInjectTicks, __ATOMIC_ACQUIRE);
                             const bool injectActive = injectTicks && (now - injectTicks) < (timerHz / 2);
                             if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockLock(l);
-                            if (!blocked && !injectActive && pad.count && rx.frame[5] == 5 && rx.frame[6] == 2)
-                                pad.submit(keyboard, nullptr, 0, pad.buttons);
-                            if (!blocked && !injectActive && (pad.count || pad.buttons) && rx.frame[5] == 1 && rx.frame[6] == 2)
-                                pad.submit(keyboard, nullptr, 0, 0);
+                            if (!injectActive) {
+                                if (blocked || wasDisplayAsleep) {
+                                    if (pad.pendingRelease()) pogoReleasePad(keyboard, pad);
+                                } else if (rx.frame[6] == 2 && (rx.frame[5] == 5 || rx.frame[5] == 1)) {
+                                    pad.submit(keyboard, nullptr, 0, rx.frame[5] == 5 ? pad.buttons : 0);
+                                } else {
+                                    pad.retryReleases(keyboard);
+                                }
+                            }
                             if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
                         }
                         if (keyboard) pogoWirelessIdentity(keyboard, radioNode.get(), rx.frame + 5, rx.frame[4]);
@@ -788,7 +801,7 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                         wakeDeadline = 0;
                         if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockLock(l);
                         pad.update(keyboard, rx.frame + 5, rx.frame[4]);
-                        const bool activePad = (pad.count != 0 || pad.buttons != 0);
+                        const bool activePad = (pad.rawCount != 0 || pad.buttons != 0);
                         if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
                         if (activePad) pogoWakeDisplayForInput();
                     } else if (keyboard && rx.frame[3] == 1 && rx.frame[4] == 8) {
@@ -889,7 +902,7 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
             // Poll cover battery level (0x08) and charge current (0x09) periodically
             // once awake handshake finishes and no active touch burst is in progress.
             const uint64_t pollInterval = lastBattTx ? 30 * timerHz : 3 * timerHz;
-            if (coverAwake && !needWakeAck && attempts >= 3 && !pad.count && !held &&
+            if (coverAwake && !needWakeAck && attempts >= 3 && !pad.rawCount && !held &&
                 now - lastTx >= timerHz && now - lastBattTx >= pollInterval) {
                 pogoQueryBattery(keyboard, (battQueryStep & 1) ? 0x09 : 0x08);
                 ++battQueryStep;
@@ -920,7 +933,7 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                 continue;
             }
             // Service the 50 ms power state machine even when no bytes arrive.
-            unsigned ms = irqWorking ? (pad.count ? 8 : 50) : 2;
+            unsigned ms = irqWorking ? (pad.rawCount ? 8 : 50) : 2;
             if (capsHoldDeadline && now < capsHoldDeadline) {
                 const uint64_t remMs = ((capsHoldDeadline - now) * 1000ULL + timerHz - 1ULL) / timerHz;
                 if (remMs < ms) ms = remMs ? static_cast<unsigned>(remMs) : 1u;

@@ -211,12 +211,24 @@ bool PadUfsResetPort::unitReady ()
   if (softLink) {
     __atomic_store_n (&gPadResetProbeSlot, 0xffffffffU, __ATOMIC_RELEASE);
   }
-  if (ready && __atomic_load_n (&gPadChipVolatileMarker, __ATOMIC_ACQUIRE)) {
+  const bool markerArmed = __atomic_load_n (&gPadChipVolatileMarker, __ATOMIC_ACQUIRE);
+  if (ready && (softLink || markerArmed)) {
     if (softLink) {
       if (__atomic_load_n (&gPadResetSawAttention, __ATOMIC_ACQUIRE)) {
         // 通过 JEDEC UFS 易失标志 fWriteBoosterEn (0x0e) 交叉判定芯片是否真发生了内部复位。
-        uint8_t wbNow = 1U;
-        if (padResetUpiu (0x16, 0x01, 0x05, 0x0e, 500000U, &wbNow) && wbNow == 0U) {
+        uint8_t wbNow = 0U;
+        const bool verified = markerArmed &&
+            padResetUpiu (0x16, 0x01, 0x05, 0x0e, 500000U, &wbNow) && wbNow <= 1U;
+        // The probe consumed the reset indication. With no trustworthy
+        // marker, an old dirty write cannot be certified by a later flush.
+        // Leave the marker untouched and keep reads available.
+        if (!verified) {
+          gPadUnsaved.lose ();
+#ifdef KERNEL
+          if (gPadUnsaved.lost)
+            IOLog ("OPD2404 UFS: unverified cache after link reset, writes blocked (marker=%u)\n", markerArmed ? 1U : 0U);
+#endif
+        } else if (wbNow == 0U) {
           const bool hadUnsaved = gPadUnsaved.any ();
           gPadUnsaved.lose ();
           __atomic_store_n (&gPadWbRestore, true, __ATOMIC_RELEASE);

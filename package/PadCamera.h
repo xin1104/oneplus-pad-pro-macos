@@ -18,6 +18,8 @@ enum : uint32_t {
 };
 
 void   opd2404_camera_start(void);
+// true fences new camera users if safe. false releases the fence on cancel/wake.
+bool   opd2404_camera_system_sleep(bool sleep);
 bool   opd2404_camera_is_present(uint32_t camIdx);
 int    opd2404_camera_stream_open(uint32_t camIdx);
 int    opd2404_camera_stream_grab_yuy2(uint32_t camIdx, uint8_t *dstYuy2, uint32_t *outSeq);

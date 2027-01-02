@@ -373,6 +373,17 @@ void phyInit() {
 }
 
 static bool gUtmiPipeSelected = false;
+
+// PM closes admission before checking for in-flight work. A racing entry
+// either sees the closed gate or vetoes sleep until all accesses have left.
+static bool gUsbBlocked;
+static uint32_t gUsbUsers;
+struct UsbPhyAccess {
+    UsbPhyAccess() { __atomic_add_fetch(&gUsbUsers, 1u, __ATOMIC_SEQ_CST); }
+    ~UsbPhyAccess() { __atomic_sub_fetch(&gUsbUsers, 1u, __ATOMIC_SEQ_CST); }
+    bool allowed() const { return !__atomic_load_n(&gUsbBlocked, __ATOMIC_SEQ_CST); }
+};
+
 static bool gUsbClocksReady = false;
 static IOLock *gQmpLock = nullptr;
 
@@ -957,6 +968,8 @@ static QcomDwc3Xdci *gController = nullptr;
 static int gVbusOn = -1;
 static int gOtgHint = 0;
 static QcomUcsi gUcsi{};
+// Published only by the UCSI owner. An unknown port is never idle for M1.
+static bool gM1Detached = false;
 enum Role { kRoleNone = 0, kRoleDevice = 1, kRoleHost = 2 };
 static IOLock *gRoleLock = nullptr;
 static int gRoleWanted = kRoleNone, gRoleApplied = kRoleNone, gCoreRole = kRoleDevice;
@@ -967,9 +980,81 @@ static bool gAudioAccAttached = false;
 
 extern "C" void opd2404_audio_usb_headset_notify(bool connected, uint8_t orientation) __attribute__((weak_import));
 
+// A new UCSI connection can select the same role as the previous one.
+static uint32_t gRoleEpoch;
+enum PortRefresh : uint32_t { kCurrent, kNeedStatus, kReadingStatus, kAckingStatus };
+static uint32_t gRefresh;
+static bool gConnectionChanging;
+
+static bool usbClocksReady() {
+    if (!gGcc.va || !gTcsrMap.va) return false;
+    // Do not reset the shared PHY to test it. Check the same power domains,
+    // branches and clock references that bringUp() enabled.
+    constexpr uint32_t domains[] = {0x39004u, 0x50018u};
+    for (uint32_t off : domains) {
+        const uint32_t state = gGcc.va[off / 4];
+        if ((state & 0x80000001u) != 0x80000000u) return false;
+    }
+    constexpr uint32_t branches[] = {0x39088u, 0x39018u, 0x3908cu, 0x39024u, 0x39028u};
+    for (uint32_t off : branches) {
+        if ((gGcc.va[off / 4] & 0x80000001u) != 1u) return false;
+    }
+    constexpr uint32_t refs[] = {0x108u, 0x118u};
+    for (uint32_t off : refs) {
+        const uint32_t ref = gTcsrMap.va[off / 4];
+        if (ref == UINT32_MAX || !(ref & 1u)) return false;
+    }
+    return true;
+}
+
+extern "C" bool opd2404_usb_port_ready() {
+    return !opd2404_system_sleep_in_progress() &&
+           !__atomic_load_n(&gUsbBlocked, __ATOMIC_SEQ_CST) &&
+           !__atomic_load_n(&gConnectionChanging, __ATOMIC_ACQUIRE) &&
+           __atomic_load_n(&gRefresh, __ATOMIC_ACQUIRE) == kCurrent;
+}
+
+extern "C" bool opd2404_usb_sleep_ready() {
+    return __atomic_load_n(&gUsbBlocked, __ATOMIC_SEQ_CST) &&
+           !__atomic_load_n(&gUsbUsers, __ATOMIC_SEQ_CST) &&
+           __atomic_load_n(&gRoleWanted, __ATOMIC_ACQUIRE) == kRoleNone &&
+           __atomic_load_n(&gRoleApplied, __ATOMIC_ACQUIRE) == kRoleNone;
+}
+
+extern "C" bool opd2404_usb_system_sleep(bool sleep) {
+    if (sleep) {
+        __atomic_store_n(&gUsbBlocked, true, __ATOMIC_SEQ_CST);
+        // No xHCI/xDCI suspend contract yet. Never collapse a live controller.
+        return opd2404_usb_sleep_ready();
+    }
+    if (gRoleLock) {
+        unsigned i = 0;
+        while (!usbClocksReady()) {
+            if (++i >= 100) return false;
+            IOSleep(1);
+        }
+        // Only require a UCSI connector refresh when UCSI is initialized and healthy;
+        // if UCSI never started or died (e.g. ADSP SSR), do not permanently lock USB/DP.
+        if (gUcsi.buffer_bytes && gUcsi.state != kUcsiFailed) {
+            __atomic_store_n(&gRefresh, kNeedStatus, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&gRefresh, kCurrent, __ATOMIC_RELEASE);
+        }
+    }
+    __atomic_store_n(&gUsbBlocked, false, __ATOMIC_SEQ_CST);
+    return true;
+}
+
+static bool roleCurrent(int role, uint32_t epoch) {
+    return opd2404_usb_port_ready() &&
+           epoch == __atomic_load_n(&gRoleEpoch, __ATOMIC_ACQUIRE) &&
+           role == __atomic_load_n(&gRoleWanted, __ATOMIC_ACQUIRE) && usbClocksReady();
+}
+
 static void wantRole(int role) {
     if (!gRoleLock) return;
     IOLockLock(gRoleLock);
+    if (role != gRoleWanted) __atomic_add_fetch(&gRoleEpoch, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&gRoleWanted, role, __ATOMIC_RELEASE);
     IOLockWakeup(gRoleLock, &gRoleWanted, false);
     IOLockUnlock(gRoleLock);
@@ -1321,8 +1406,9 @@ static void enterHost() {
     }
 }
 
-static bool enterRole(int role) {
+static bool enterRole(int role, uint32_t epoch) {
     if (role == kRoleNone) return true;
+    if (!roleCurrent(role, epoch)) return false;
     gHostFault = 0;
     if (role == kRoleHost && __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE) < 0) {
         // Give Altmode/CC orientation up to 300 ms to settle before QMP init & xHCI bring-up.
@@ -1330,11 +1416,9 @@ static bool enterRole(int role) {
             IOSleep(20);
         }
     }
+    if (!roleCurrent(role, epoch)) return false;
     followOrientation();
-    IOLockLock(gRoleLock);
-    const bool wanted = role == gRoleWanted;
-    IOLockUnlock(gRoleLock);
-    if (!wanted || !setCoreRole(role)) return false;
+    if (!roleCurrent(role, epoch) || !setCoreRole(role) || !roleCurrent(role, epoch)) return false;
     if (role == kRoleHost) {
         enterHost();
         return gHostNub != nullptr;
@@ -1416,18 +1500,25 @@ static void hostStats() {
 static void roleThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "caihong-usb-role");
     unsigned failures = 0, powerRetries = 0;
+    uint32_t appliedEpoch = 0;
     uint64_t nextPower = 0;
     for (;;) {
         IOLockLock(gRoleLock);
-        while (gRoleWanted == gRoleApplied) {
+        while (gRoleWanted == gRoleApplied &&
+               (gRoleApplied == kRoleNone || appliedEpoch == __atomic_load_n(&gRoleEpoch, __ATOMIC_ACQUIRE))) {
             if (gRoleApplied != kRoleHost) {
                 IOLockSleep(gRoleLock, &gRoleWanted, THREAD_UNINT);
             } else {
                 uint64_t deadline;
                 clock_interval_to_deadline(250, kMillisecondScale, &deadline);
                 IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
-                if (gRoleWanted != kRoleHost) break;
+                if (gRoleWanted != kRoleHost || appliedEpoch != __atomic_load_n(&gRoleEpoch, __ATOMIC_ACQUIRE)) break;
                 IOLockUnlock(gRoleLock);
+                UsbPhyAccess access;
+                if (!access.allowed() || !opd2404_usb_port_ready() || !usbClocksReady()) {
+                    IOLockLock(gRoleLock);
+                    continue;
+                }
                 // If CC/Altmode orientation arrived after Host mode started and SuperSpeed port
                 // has not trained yet (CCS == 0), re-orient the QMP PHY so USB 3.x works either way.
                 const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
@@ -1442,14 +1533,28 @@ static void roleThread(void *, wait_result_t) {
             }
         }
         const int role = gRoleWanted;
+        const uint32_t epoch = __atomic_load_n(&gRoleEpoch, __ATOMIC_ACQUIRE);
         IOLockUnlock(gRoleLock);
-        if (role == kRoleHost) gDeviceStackAllowed = false;
-        leaveRole(gRoleApplied);
-        gRoleApplied = kRoleNone;
-        if (role == kRoleNone) {
-            __atomic_store_n(&gOrientation, -1, __ATOMIC_RELEASE);
+        bool enterOk = false;
+        bool admitted = false;
+        {
+            UsbPhyAccess access;
+            if (access.allowed() && roleCurrent(role, epoch)) {
+                admitted = true;
+                if (role == kRoleHost) gDeviceStackAllowed = false;
+                leaveRole(gRoleApplied);
+                __atomic_store_n(&gRoleApplied, kRoleNone, __ATOMIC_RELEASE);
+                if (role == kRoleNone) {
+                    __atomic_store_n(&gOrientation, -1, __ATOMIC_RELEASE);
+                }
+                enterOk = enterRole(role, epoch);
+            }
         }
-        if (!enterRole(role)) {
+        if (!admitted) {
+            IOSleep(50);
+            continue;
+        }
+        if (!enterOk) {
             if (role != kRoleHost) failures = 0;
             else if (failures < 0xffffffffu) ++failures;
             const unsigned delay = hostRetryMs(failures);
@@ -1459,7 +1564,8 @@ static void roleThread(void *, wait_result_t) {
             uint64_t deadline;
             clock_interval_to_deadline(delay, kMillisecondScale, &deadline);
             IOLockLock(gRoleLock);
-            while (gRoleWanted == role && mach_absolute_time() < deadline)
+            while (gRoleWanted == role && epoch == __atomic_load_n(&gRoleEpoch, __ATOMIC_ACQUIRE) &&
+                   !opd2404_system_sleep_in_progress() && mach_absolute_time() < deadline)
                 IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
             if (gRoleWanted != role) failures = 0;
             IOLockUnlock(gRoleLock);
@@ -1467,7 +1573,8 @@ static void roleThread(void *, wait_result_t) {
         }
         failures = powerRetries = 0;
         nextPower = 0;
-        gRoleApplied = role;
+        appliedEpoch = epoch;
+        __atomic_store_n(&gRoleApplied, role, __ATOMIC_RELEASE);
         if (role == kRoleHost) hostStats();
         native_usb_stats[44] = static_cast<uint32_t>(role) |
                                (static_cast<uint32_t>(gRoleWanted) << 8) |
@@ -1478,7 +1585,7 @@ static void roleThread(void *, wait_result_t) {
 }
 
 extern "C" void qcom_dwc3_vbus(int online) {
-    gVbusOn = (online != 0) ? 1 : 0;
+    __atomic_store_n(&gVbusOn, (online != 0) ? 1 : 0, __ATOMIC_RELEASE);
     cableChanged();
 }
 
@@ -1497,6 +1604,8 @@ extern "C" void qcom_dwc3_altmode(uint16_t svid, uint8_t, uint8_t, uint8_t,
 }
 
 extern "C" void qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {
+    UsbPhyAccess access;
+    if (!access.allowed()) return;
     QmpGuard qmpGuard;
     // 4-lane DisplayPort (mode=2) dedicates all four QMP lanes to DP and stops the
     // QMP USB3 PCS PIPE clock. Switch DWC3 QSCRATCH to UTMI-as-PIPE BEFORE switching
@@ -1553,6 +1662,7 @@ extern "C" void qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse)
 }
 
 extern "C" void qcom_dwc3_orientation(int orientation, uint32_t muxCtrl) {
+    if (!opd2404_usb_port_ready()) return;
     if (muxCtrl == 0x100u) {
         __atomic_fetch_add(&gCcOriCount, 1u, __ATOMIC_RELAXED);
     } else {
@@ -1575,6 +1685,7 @@ extern "C" void qcom_dwc3_host_load(int result, bool ready) {
     native_usb_stats[46] = static_cast<uint32_t>(result) << 16;
 }
 
+static bool gUcsiSuppressDataHost = false;
 static uint32_t gBoardUcsiGen = 0;
 static uint32_t gLastUcsiRoleBits = 0;
 static bool gLastUcsiConnected = false;
@@ -1594,35 +1705,159 @@ static void syncBoardUcsiGen() {
 
 static void ucsiStats() {
     syncBoardUcsiGen();
+    const bool detached = gUcsi.state == kUcsiReady && !gUcsi.polling &&
+        gUcsi.status_valid && !gUcsi.connected && !(gUcsi.status & (1u << 19));
+    __atomic_store_n(&gM1Detached, detached, __ATOMIC_RELEASE);
     native_usb_stats[40] = static_cast<uint32_t>(gUcsi.state) | (gUcsi.version << 16);
     native_usb_stats[41] = gUcsi.status;
     native_usb_stats[42] = gUcsi.cci;
     native_usb_stats[43] = gUcsi.changes | (gUcsi.errors << 16);
 }
 
-extern "C" uint32_t qcom_ucsi_start(uint8_t *out) {
+static void resetUcsiHostState(bool preserveBuffer, bool clearSuppressDataHost) {
     gLastUcsiValid = false;
     gLastUcsiConnected = false;
     gLastUcsiRoleBits = 0;
-    const uint32_t n = ucsi_start(&gUcsi, out);
+    if (clearSuppressDataHost) gUcsiSuppressDataHost = false;
+    const uint32_t previous = gUcsi.connection_generation;
+    if (preserveBuffer) {
+        const uint32_t bufferBytes = gUcsi.buffer_bytes;
+        const uint32_t version = gUcsi.version;
+        const uint32_t changes = gUcsi.changes;
+        const uint32_t errors = gUcsi.errors + 1u;
+        memset(&gUcsi, 0, sizeof(gUcsi));
+        gUcsi.buffer_bytes = bufferBytes;
+        gUcsi.version = version;
+        gUcsi.changes = changes;
+        gUcsi.errors = errors;
+    }
+    gUcsi.connection_generation = previous;
+    __atomic_store_n(&gConnectionChanging, false, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&gRefresh, __ATOMIC_ACQUIRE) != kCurrent)
+        __atomic_store_n(&gRefresh, kNeedStatus, __ATOMIC_RELEASE);
+}
+
+static void finishUcsiHostReset() {
+    __atomic_add_fetch(&gRoleEpoch, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gOrientation, -1, __ATOMIC_RELEASE);
     ucsiStats();
+}
+
+extern "C" uint32_t qcom_ucsi_start(uint8_t *out) {
+    const uint32_t previous = gUcsi.connection_generation;
+    resetUcsiHostState(false, true);
+    const uint32_t n = ucsi_start(&gUcsi, out);
+    gUcsi.connection_generation = previous;
+    finishUcsiHostReset();
+    return n;
+}
+
+// Only the GLINK worker touches the UCSI command machine. Wait for any
+// existing command to drain before asking for the current connector state.
+extern "C" bool qcom_ucsi_can_pause() {
+    return gUcsi.state == kUcsiReady && !gUcsi.polling &&
+           __atomic_load_n(&gRefresh, __ATOMIC_ACQUIRE) == kCurrent;
+}
+
+extern "C" uint32_t qcom_ucsi_resume_scan(uint8_t *out) {
+    if (opd2404_system_sleep_in_progress() || gUcsi.state != kUcsiReady ||
+        !gUcsi.buffer_bytes || __atomic_load_n(&gUsbBlocked, __ATOMIC_ACQUIRE)) return 0;
+    uint32_t expected = kNeedStatus;
+    if (!__atomic_compare_exchange_n(&gRefresh, &expected, kReadingStatus, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 0;
+    const uint32_t n = ucsi_command(&gUcsi, kUcsiAskStatus, out, kUcsiStatus);
+    if (!n) {
+        uint32_t stuck = kReadingStatus;
+        __atomic_compare_exchange_n(&gRefresh, &stuck, kNeedStatus, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
     return n;
 }
 
 extern "C" uint32_t qcom_ucsi_receive(const uint8_t *data, uint32_t length, uint8_t *out) {
+    const uint32_t previous = gUcsi.connection_generation;
+    const int state = gUcsi.state;
     const uint32_t n = ucsi_receive(&gUcsi, data, length, out);
     ucsiStats();
-    if (gUcsi.state == kUcsiReady && !n) cableChanged();
+    if (previous != gUcsi.connection_generation) {
+        __atomic_store_n(&gConnectionChanging, true, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gRoleEpoch, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gOrientation, -1, __ATOMIC_RELEASE);
+    }
+    if (gUcsi.state == kUcsiFailed) {
+        __atomic_store_n(&gRefresh, kCurrent, __ATOMIC_RELEASE);
+        return n;
+    }
+    if (state == kUcsiAskStatus && gUcsi.state == kUcsiAckStatus) {
+        uint32_t expected = __atomic_load_n(&gRefresh, __ATOMIC_ACQUIRE);
+        if (expected == kReadingStatus || expected == kAckingStatus) {
+            const uint32_t next = (gUcsi.cci & kUcsiCciError) ? kNeedStatus : kAckingStatus;
+            __atomic_compare_exchange_n(&gRefresh, &expected, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+    } else if (state == kUcsiAckStatus && (gUcsi.cci & kUcsiCciError)) {
+        uint32_t expected = kAckingStatus;
+        __atomic_compare_exchange_n(&gRefresh, &expected, kNeedStatus, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+    if (gUcsi.state == kUcsiReady && !n) {
+        if (gUcsiSuppressDataHost) {
+            gUcsiSuppressDataHost = false;
+            // After recovering from a SET_UOR timeout, suppress repeating SET_UOR
+            // while a PD-DFP partner remains attached without AltMode (PPM_RESET
+            // itself latches bit 14 connect_change on the first status read).
+            // Unplugging clears data_host_error automatically in ucsi_advance().
+            if (gUcsi.status_valid && gUcsi.connected &&
+                ((gUcsi.status >> 16) & 7u) == 3u && gUcsi.partner == kUcsiPartnerDfp &&
+                !(gUcsi.status & (1u << 22))) {
+                gUcsi.data_host_requested = 1;
+                gUcsi.data_host_error = 1;
+            }
+        }
+        cableChanged();
+        __atomic_store_n(&gConnectionChanging, false, __ATOMIC_RELEASE);
+        uint32_t expected = kAckingStatus;
+        if (!__atomic_compare_exchange_n(&gRefresh, &expected, kCurrent, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED) &&
+            expected == kReadingStatus) {
+            __atomic_compare_exchange_n(&gRefresh, &expected, kNeedStatus, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        }
+    }
     return n;
 }
 
 extern "C" uint32_t qcom_ucsi_tick(uint8_t *out) {
+    const int prevState = gUcsi.state;
     const uint32_t n = ucsi_tick(&gUcsi, out);
     ucsiStats();
+    if (gUcsi.state == kUcsiFailed) {
+        if (prevState == kUcsiSetDataHost || prevState == kUcsiAckDataHost)
+            gUcsiSuppressDataHost = true;
+        __atomic_store_n(&gRefresh, kCurrent, __ATOMIC_RELEASE);
+    } else if (gUcsi.state == kUcsiReady && !n) {
+        const uint32_t cur = __atomic_load_n(&gRefresh, __ATOMIC_ACQUIRE);
+        if (cur == kReadingStatus || cur == kAckingStatus) {
+            uint32_t expected = cur;
+            __atomic_compare_exchange_n(&gRefresh, &expected, kNeedStatus, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+        }
+    }
     return n;
 }
 
 extern "C" bool qcom_ucsi_polling(void) { return gUcsi.polling != 0; }
+
+extern "C" bool qcom_ucsi_failed(void) { return gUcsi.state == kUcsiFailed; }
+
+// Recover from kUcsiFailed (e.g. a PD peer leaving CCI BUSY on SET_UOR).
+// When the UCSI mailbox size is already known, send PPM_RESET directly so we do
+// not spin in kUcsiFirstRead while PPM still reports kUcsiCciBusy.
+extern "C" uint32_t qcom_ucsi_recover(uint8_t *out) {
+    if (gUcsi.state != kUcsiFailed) return 0;
+    if (!gUcsi.buffer_bytes) {
+        return qcom_ucsi_start(out);
+    }
+    // Preserve mailbox geometry/counters and gUcsiSuppressDataHost across BUSY recovery.
+    resetUcsiHostState(true, false);
+    const uint32_t n = ucsi_command(&gUcsi, kUcsiResetting, out, kUcsiReset);
+    finishUcsiHostReset();
+    return n;
+}
 
 extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *out) {
     const uint32_t bytes = ucsi_request_data_host(&gUcsi, out);
@@ -1639,6 +1874,17 @@ extern "C" bool qcom_ucsi_connection(uint32_t *generation, uint32_t *status) {
     return true;
 }
 
+// Physical attach/detach generation (gUcsi.connection_generation). Unlike
+// qcom_ucsi_connection() (which bumps gBoardUcsiGen on PD role/AltMode bit
+// transitions on the same cable), this only advances on physical connect/detach
+// or UCSI reset.
+extern "C" bool qcom_ucsi_phys_connection(uint32_t *generation, uint32_t *status) {
+    if (!gUcsi.status_valid || gUcsi.state == kUcsiFailed) return false;
+    if (generation) *generation = gUcsi.connection_generation;
+    if (status) *status = gUcsi.status;
+    return true;
+}
+
 extern "C" bool qcom_ucsi_ready(void) {
     return gUcsi.status_valid != 0 && gUcsi.state == kUcsiReady &&
            !gUcsi.change_pending && !gUcsi.change_read;
@@ -1649,15 +1895,35 @@ extern "C" bool qcom_ucsi_power_source(void) {
     return gUcsi.status_valid != 0 && gUcsi.connected != 0 && ((gUcsi.status & (1u << 20)) != 0);
 }
 
+extern "C" uint32_t opd2404_usb_m1_blockers(void) {
+    // Stage 12 means that the controller is published, including when unplugged.
+    // Never touch MMIO here. The later USB prepare step blocks new users and
+    // independently rechecks the two roles and in-flight access count.
+    uint32_t b = 0;
+    if (__atomic_load_n(&native_usb_stats[0], __ATOMIC_ACQUIRE) != 12u) b |= 1u;
+    if (!__atomic_load_n(&gM1Detached, __ATOMIC_ACQUIRE)) b |= 2u;
+    if (__atomic_load_n(&gVbusOn, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(&gOtgHint, __ATOMIC_ACQUIRE) != 0) b |= 4u;
+    if (__atomic_load_n(&gRoleWanted, __ATOMIC_ACQUIRE) != kRoleNone ||
+        __atomic_load_n(&gRoleApplied, __ATOMIC_ACQUIRE) != kRoleNone ||
+        __atomic_load_n(&gRoleOverride, __ATOMIC_ACQUIRE) != 0) b |= 8u;
+    if (__atomic_load_n(&gConnectionChanging, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gRefresh, __ATOMIC_ACQUIRE) != kCurrent) b |= 16u;
+    if (__atomic_load_n(&gUsbUsers, __ATOMIC_SEQ_CST)) b |= 32u;
+    return b;
+}
+
 extern "C" bool opd2404_usb_active(void) {
-    return static_cast<int>(__atomic_load_n(&native_usb_stats[0], __ATOMIC_ACQUIRE)) >= 2;
+    return opd2404_usb_m1_blockers() != 0;
 }
 
 extern "C" bool opd2404_usb_device_enumerated(void) {
     // True ONLY when xDCI is actively in Device mode AND a real USB host PC has assigned
     // a non-zero USB device address in DWC3 DCFG[9:3] (0x0a60c700). Never blocks UCSI
     // SET_UOR(DFP) for single-cable PD-Source DisplayPort monitors/docks!
-    if (gCoreRole != kRoleDevice || gRoleApplied != kRoleDevice || !gGlobals.va) return false;
+    UsbPhyAccess access;
+    if (!access.allowed() || !opd2404_usb_port_ready() ||
+        gCoreRole != kRoleDevice || gRoleApplied != kRoleDevice || !gGlobals.va || !usbClocksReady()) return false;
     if (native_usb_stats[12] <= native_usb_stats[13]) return false;
     const uint32_t dcfg = gGlobals.va[0x700 / 4];
     const uint32_t devAddr = (dcfg >> 3) & 0x7fu;
@@ -1751,7 +2017,8 @@ extern "C" int opd2404_usb_set_role(int mode) {
 }
 
 extern "C" unsigned opd2404_usb_report(char *out, size_t room) {
-    if (!out || room < 64) return 0;
+    UsbPhyAccess access;
+    if (!out || room < 64 || !access.allowed() || !opd2404_usb_port_ready()) return 0;
     uint32_t gfsr = 0, cbfsr = 0, fsynr0 = 0;
     uint64_t cbfar = 0;
     if (gSmmu.va) {

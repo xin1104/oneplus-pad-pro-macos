@@ -61,6 +61,8 @@ uint64_t gLastAbs = 0, gMinIntervalAbs = 0;
 struct LevelState {
     uint8_t crossed[kInputs]{};
     uint8_t level = 0, highest = 0;
+    bool haveSample = false;
+    uint32_t fresh = 0, known = 0; // Bit i refers to kInputGroup[i].
     uint32_t rounds = 0, changes = 0, lastSamples = 0, sameSamples = 0, stale = 0;
 } gLevel;
 
@@ -73,7 +75,7 @@ struct ClientStats {
 
 unsigned evalInput(unsigned prevCrossed, int32_t mc, const Trip *trips)
 {
-    if (mc == PAD_THERMAL_NONE) return 0;
+    if (mc == PAD_THERMAL_NONE) return prevCrossed;
     unsigned lvl = 0;
     for (unsigned t = 0; t < kTrips; ++t) {
         const int32_t thr = prevCrossed > t ? trips[t].mc - trips[t].hystMc : trips[t].mc;
@@ -93,23 +95,33 @@ unsigned computeLevelLocked()
     const bool sampled = __atomic_load_n(&opd2404_thermal_stage, __ATOMIC_ACQUIRE) == 2u;
     const uint32_t samples = __atomic_load_n(&opd2404_thermal_samples, __ATOMIC_ACQUIRE);
 
-    if (gLevel.rounds && samples == gLevel.lastSamples) {
-        if (gLevel.sameSamples < kStaleRounds) gLevel.sameSamples++;
-    } else {
-        gLevel.sameSamples = 0;
+    // TSENS publishes the sequence after the group values. A repeated sequence
+    // cannot establish cooling, even if the next scan has started writing.
+    const bool fresh = sampled && (!gLevel.haveSample || samples != gLevel.lastSamples);
+    if (fresh) {
+        gLevel.haveSample = true;
+        gLevel.lastSamples = samples;
     }
-    gLevel.lastSamples = samples;
-    const bool usable = sampled && gLevel.sameSamples < kStaleRounds;
 
+    // mTPL has no unknown level. An unseen group contributes zero. Thereafter
+    // only a valid reading from that group can change its hysteresis state.
+    gLevel.fresh = 0;
     unsigned lvl = 0;
     for (unsigned i = 0; i < kInputs; ++i) {
         const unsigned grp = kInputGroup[i];
-        const int32_t mc = usable ? __atomic_load_n(&opd2404_thermal_now[grp], __ATOMIC_ACQUIRE) : PAD_THERMAL_NONE;
+        const int32_t mc = fresh ? __atomic_load_n(&opd2404_thermal_now[grp], __ATOMIC_ACQUIRE) : PAD_THERMAL_NONE;
+        if (mc != PAD_THERMAL_NONE) gLevel.fresh |= 1u << i;
         const Trip *trips = (grp == PAD_TG_GPU) ? kGpuTrips : kCpuTrips;
         gLevel.crossed[i] = static_cast<uint8_t>(evalInput(gLevel.crossed[i], mc, trips));
         if (gLevel.crossed[i] > lvl) lvl = gLevel.crossed[i];
     }
-    if (!usable) gLevel.stale++;
+    if (fresh && gLevel.fresh) {
+        gLevel.sameSamples = 0;
+    } else if (gLevel.sameSamples < kStaleRounds) {
+        gLevel.sameSamples++;
+    }
+    if (!sampled || gLevel.sameSamples >= kStaleRounds) gLevel.stale++;
+    gLevel.known |= gLevel.fresh;
     if (lvl != gLevel.level) gLevel.changes++;
     if (lvl > gLevel.highest) gLevel.highest = static_cast<uint8_t>(lvl);
     gLevel.level = static_cast<uint8_t>(lvl);
@@ -319,9 +331,10 @@ extern "C" unsigned opd2404_thermal_level_report(char *out, size_t room)
     }
     size_t used = 0;
     int n = snprintf(out, room,
-        "OPD2404 thermal-level: st=%d level=%u(%s) high=%u rounds=%u chg=%u stale=%u open=%u/%u/%u count=%u list=%u",
+        "OPD2404 thermal-level: st=%d level=%u(%s) high=%u rounds=%u chg=%u stale=%u open=%u/%u/%u count=%u list=%u fresh/known=%x/%x",
         st, ls.level, ls.level < 5 ? kLevelName[ls.level] : "?", ls.highest,
-        ls.rounds, ls.changes, ls.stale, cs.opens, cs.refused, cs.closes, cs.counts, cs.lists);
+        ls.rounds, ls.changes, ls.stale, cs.opens, cs.refused, cs.closes, cs.counts, cs.lists,
+        ls.fresh, ls.known);
     if (n > 0) used = (static_cast<size_t>(n) < room) ? static_cast<size_t>(n) : (room - 1);
     for (unsigned i = 0; i < kClients && used + 2 < room; ++i) {
         if (!cs.client[i].reads) continue;

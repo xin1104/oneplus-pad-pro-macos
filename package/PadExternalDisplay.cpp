@@ -112,7 +112,7 @@ constexpr size_t   kRelbufClientsOffset   = 0x2098;
 constexpr unsigned kExtSmmuSlotBase   = 8;
 constexpr unsigned kExtDirectSlots    = 3;  // slots 8, 9, 10 for zero-copy compositor IOSurfaces
 constexpr unsigned kExtScratchSlot    = 11; // slot 11 for solid-black / RGhA conversion scratch
-constexpr unsigned kExtMaxModes       = 16;
+constexpr unsigned kExtMaxModes       = 24; // Match the EDID parser, filter after reading all candidates.
 constexpr unsigned kExtMaxPages       = 16384; // 64 MiB in 4 KiB pages
 
 volatile uint32_t gExtStats[12]; // [0]=conn [1]=w [2]=h [3]=hz [4]=timingId [5]=valOk [6]=valRej [7]=rejReason [8]=flips [9]=retires [10]=vsync [11]=hotplugs
@@ -590,6 +590,34 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         return pick;
     }
 
+    void clearEdidProperties() {
+        modeCount = activeModeIdx = activeTimingID = 0;
+        activeWidth = activeHeight = vsyncHz = 0;
+        activeMode = {};
+        bzero(modes, sizeof(modes));
+        for (unsigned i = 1; i <= 4; ++i) gExtStats[i] = 0;
+        removeProperty("TimingElements");
+        removeProperty("ColorElements");
+        removeProperty("DisplayAttributes");
+        removeProperty("NativeDisplayEDID");
+        removeProperty("DPTimingModeId");
+        removeProperty("DisplayWidth");
+        removeProperty("DisplayHeight");
+        if (childDisplay) {
+            childDisplay->removeProperty("IODisplayEDID");
+            childDisplay->removeProperty("DisplayVendorID");
+            childDisplay->removeProperty("DisplayProductID");
+        }
+    }
+
+    void updateChildEdid(OSData *edid) {
+        if (!childDisplay || !edid || edid->getLength() < 128) return;
+        const auto *b = static_cast<const uint8_t *>(edid->getBytesNoCopy());
+        childDisplay->setProperty("IODisplayEDID", edid);
+        childDisplay->setProperty("DisplayVendorID", static_cast<unsigned long long>((b[8] << 8) | b[9]), 32);
+        childDisplay->setProperty("DisplayProductID", static_cast<unsigned long long>(b[10] | (b[11] << 8)), 32);
+    }
+
     // Build macOS IOAV TimingElements, ColorElements, DisplayAttributes, and child IODisplayEDID
     bool publishEdidProperties() {
         PadDpTiming raw[kExtMaxModes];
@@ -597,28 +625,24 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         const uint32_t maxPclk = opd2404_dp_max_pclk_khz();
 
         modeCount = 0;
+        PadDpTiming cur{};
+        const bool validActive = opd2404_dp_get_active_mode(&cur) && !(cur.hActive & 1u);
+        if (!maxPclk || !validActive) return false;
+        activeModeIdx = kExtMaxModes;
         for (unsigned i = 0; i < rawCount && modeCount < kExtMaxModes; ++i) {
             const auto &m = raw[i];
             if (!m.hActive || !m.vActive || (m.hActive & 1u) || m.hActive > 3840 || m.vActive > 2160) continue;
             const uint64_t stride = (static_cast<uint64_t>(m.hActive) * 4u + 63u) & ~63ull;
             if (stride * m.vActive > static_cast<uint64_t>(kExtMaxPages) * 4096u) continue;
-            if (maxPclk && m.pixelClockKhz > maxPclk) continue;
+            if (!m.pixelClockKhz || m.pixelClockKhz > maxPclk) continue;
+            if (cur.hActive == m.hActive && cur.vActive == m.vActive &&
+                cur.refreshHz == m.refreshHz && cur.pixelClockKhz == m.pixelClockKhz) activeModeIdx = modeCount;
             modes[modeCount++] = m;
         }
-        if (modeCount == 0) {
-            PadDpTiming cur{};
-            if (opd2404_dp_get_active_mode(&cur) && cur.hActive && cur.vActive &&
-                !(cur.hActive & 1u) && cur.hActive <= 3840 && cur.vActive <= 2160) {
-                modes[modeCount++] = cur;
-            } else {
-                modes[modeCount++] = PadDpTiming{148500, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 1};
-            }
-        }
-
-        // Pick preferred mode index
-        activeModeIdx = 0;
-        for (unsigned i = 0; i < modeCount; ++i) {
-            if (modes[i].preferred) { activeModeIdx = i; break; }
+        // Only advertise a list that includes the actual post-training timing.
+        if (activeModeIdx >= modeCount) {
+            modeCount = 0;
+            return false;
         }
         activeMode     = modes[activeModeIdx];
         activeTimingID = static_cast<uint32_t>(kExtTimingBase + activeModeIdx);
@@ -766,28 +790,24 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         // Publish raw monitor EDID onto child IODisplay (CoreDisplay / System Settings reads it)
         uint8_t edid[512] = {};
         const unsigned edidLen = opd2404_dp_get_edid(edid, sizeof(edid));
-        if (edidLen >= 128) {
-            OSData *edidData = OSData::withBytes(edid, edidLen);
-            if (edidData) {
-                setProperty("NativeDisplayEDID", edidData);
-                if (childDisplay) {
-                    childDisplay->setProperty("IODisplayEDID", edidData);
-                    childDisplay->setProperty("DisplayVendorID", static_cast<unsigned long long>((edid[8] << 8) | edid[9]), 32);
-                    childDisplay->setProperty("DisplayProductID", static_cast<unsigned long long>(edid[10] | (edid[11] << 8)), 32);
-                } else if (!displayChildAttached) {
-                    displayChildAttached = true;
-                    retain();
-                    thread_t th = nullptr;
-                    if (kernel_thread_start(attachChildDisplayThread, this, &th) == KERN_SUCCESS && th) {
-                        thread_deallocate(th);
-                    } else {
-                        displayChildAttached = false;
-                        release();
-                    }
-                }
-                edidData->release();
+        if (!done || edidLen < 128) return false;
+        OSData *edidData = OSData::withBytes(edid, edidLen);
+        if (!edidData) return false;
+        done = setProperty("NativeDisplayEDID", edidData);
+        if (done && childDisplay) {
+            updateChildEdid(edidData);
+        } else if (done && !displayChildAttached) {
+            displayChildAttached = true;
+            retain();
+            thread_t th = nullptr;
+            if (kernel_thread_start(attachChildDisplayThread, this, &th) == KERN_SUCCESS && th) {
+                thread_deallocate(th);
+            } else {
+                displayChildAttached = false;
+                release();
             }
         }
+        edidData->release();
         return done;
     }
 
@@ -798,19 +818,24 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
                             ? OSMetaClass::allocClassWithName("IODisplay")
                             : nullptr;
         IOService *disp = OSDynamicCast(IOService, obj);
-        OSData *edid = OSDynamicCast(OSData, self->getProperty("NativeDisplayEDID"));
         bool attached = false;
-        if (disp && edid && edid->getLength() >= 128 && disp->init()) {
-            const uint8_t *b = static_cast<const uint8_t *>(edid->getBytesNoCopy());
-            disp->setProperty("IODisplayEDID", edid);
-            disp->setProperty("DisplayVendorID", static_cast<unsigned long long>((b[8] << 8) | b[9]), 32);
-            disp->setProperty("DisplayProductID", static_cast<unsigned long long>(b[10] | (b[11] << 8)), 32);
+        if (disp && disp->init()) {
             disp->setName("ExternalDisplay");
             attached = disp->attach(self);
-            if (attached) {
-                disp->retain();
-                self->childDisplay = disp;
-            }
+        }
+        // Kext loading may outlive the original monitor. Only read or
+        // publish EDID on the same gate as disconnect and replacement.
+        if (IOWorkLoop *loop = self->getWorkLoop()) {
+            loop->runAction([](OSObject *owner, void *arg, void *, void *, void *) -> IOReturn {
+                auto *display = static_cast<PadExternalDisplay *>(owner);
+                display->displayChildAttached = arg != nullptr;
+                if (arg) {
+                    display->childDisplay = static_cast<IOService *>(arg);
+                    display->childDisplay->retain();
+                    display->updateChildEdid(OSDynamicCast(OSData, display->getProperty("NativeDisplayEDID")));
+                }
+                return kIOReturnSuccess;
+            }, self, attached ? disp : nullptr);
         }
         IOLog("PadExternalDisplay: IODisplay child %s (kext %d)\n", attached ? "attached" : "failed", (int)loaded);
         OSSafeReleaseNULL(obj);
@@ -1155,6 +1180,7 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
                 return;
             }
             if (!publishEdidProperties()) {
+                clearEdidProperties();
                 IOLog("PadExternalDisplay: failed to publish EDID properties\n");
                 return;
             }
@@ -1173,6 +1199,7 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
             if (!dpuOk) {
                 IOLog("PadExternalDisplay: DPU start failed for %ux%u@%uHz\n",
                       activeWidth, activeHeight, vsyncHz);
+                clearEdidProperties();
                 return;
             }
             connected = true;
@@ -1206,6 +1233,7 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
             transferred = false;
             opd2404_dp_dpu_stop();
             releaseDirectSlots();
+            clearEdidProperties();
             IOLog("PadExternalDisplay: unplugged\n");
             announcePowered(false);
             native_legacy_hotplug_notify(this, 0);
@@ -1449,17 +1477,19 @@ public:
                                  uint8_t *output, size_t length) const override {
         if (block != 65) return kIOReturnUnsupported;
         if (offset != 0 || parameterCount != 0 || !output || length != 44) return kIOReturnBadArgument;
-        if (!connected) return kIOReturnNotReady;
+        if (!connected || !opd2404_dp_is_ready()) return kIOReturnNotReady;
         uint32_t mode[11] = {0, activeColorID ? activeColorID : static_cast<uint32_t>(kExtColorID), activeTimingID};
         memcpy(output, mode, sizeof(mode));
         return kIOReturnSuccess;
     }
 
     IOReturn setDigitalOutMode(uint32_t colorID, uint32_t timingID) override {
+        if (!connected || !opd2404_dp_is_ready()) return kIOReturnNotReady;
         if (colorID < kExtColorID || colorID > kExtColorIDMax) return kIOReturnBadArgument;
         if (timingID < kExtTimingBase || timingID >= kExtTimingBase + modeCount) return kIOReturnBadArgument;
         const unsigned idx = timingID - static_cast<uint32_t>(kExtTimingBase);
-        const PadDpTiming &m = modes[idx];
+        const PadDpTiming m = modes[idx];
+        if (!m.pixelClockKhz || m.pixelClockKhz > opd2404_dp_max_pclk_khz()) return kIOReturnNotReady;
         const unsigned prevModeIdx = activeModeIdx;
         const PadDpTiming prevMode = activeMode;
         const uint32_t prevTimingID = activeTimingID;
@@ -1501,9 +1531,24 @@ public:
         const uint32_t nextHz = m.refreshHz ? m.refreshHz : 60u;
         uint64_t nextInterval = 0;
         nanoseconds_to_absolutetime(1000000000ull / nextHz, &nextInterval);
-        publishModeState(idx, m, timingID, colorID, m.hActive, m.vActive, nextHz, nextInterval);
 
-        if (connected && timingChanged) {
+        if (timingChanged) {
+            // Hold a connection-generation-scoped modeset guard (with DP audio STOP ACK)
+            // across stop, start, and rollback so audio cannot restart mid-modeset.
+            uint32_t modesetGen = 0u;
+            if (!opd2404_dp_begin_modeset(&modesetGen)) {
+                IOLog("PadExternalDisplay: mode switch deferred -> %ux%u@%uHz (audio quiesce refused)\n",
+                      m.hActive, m.vActive, nextHz);
+                return kIOReturnNotReady;
+            }
+            struct ModesetGuard {
+                uint32_t gen;
+                ~ModesetGuard() { opd2404_dp_end_modeset(gen); }
+            } modesetGuard{modesetGen};
+            if (!connected || !opd2404_dp_is_ready() ||
+                !m.pixelClockKhz || m.pixelClockKhz > opd2404_dp_max_pclk_khz()) {
+                return kIOReturnNotReady;
+            }
             if (fenceTimer) fenceTimer->cancelTimeout();
             if (latchTimer) latchTimer->cancelTimeout();
             fenceFor = nullptr;
@@ -1519,25 +1564,31 @@ public:
             transferred = false;
             opd2404_dp_dpu_stop();
             releaseDirectSlots();
-            const bool started = ensureScratch(activeWidth, activeHeight)
-                ? opd2404_dp_dpu_start(&activeMode, scratchIova, scratchStride)
-                : opd2404_dp_dpu_start(&activeMode, 0u, activeWidth * 4u);
+            const bool started = ensureScratch(m.hActive, m.vActive)
+                ? opd2404_dp_dpu_start(&m, scratchIova, scratchStride)
+                : opd2404_dp_dpu_start(&m, 0u, m.hActive * 4u);
             if (!started) {
                 IOLog("PadExternalDisplay: mode switch FAILED -> %ux%u@%uHz (timingID=%u), rolling back\n",
-                      activeWidth, activeHeight, vsyncHz, activeTimingID);
-                publishModeState(prevModeIdx, prevMode, prevTimingID, prevColorID,
-                                 prevWidth, prevHeight, prevVsyncHz, prevVsyncInterval);
-                if (prevWidth && prevHeight) {
-                    const bool restored = ensureScratch(activeWidth, activeHeight)
-                        ? opd2404_dp_dpu_start(&activeMode, scratchIova, scratchStride)
-                        : opd2404_dp_dpu_start(&activeMode, 0u, activeWidth * 4u);
-                    if (restored) {
-                        announcePowered(true);
-                        armFallbackVsync();
-                    }
+                      m.hActive, m.vActive, nextHz, timingID);
+                bool restored = false;
+                if (prevWidth && prevHeight && prevMode.pixelClockKhz) {
+                    restored = ensureScratch(prevWidth, prevHeight)
+                        ? opd2404_dp_dpu_start(&prevMode, scratchIova, scratchStride)
+                        : opd2404_dp_dpu_start(&prevMode, 0u, prevWidth * 4u);
+                }
+                if (restored) {
+                    publishModeState(prevModeIdx, prevMode, prevTimingID, prevColorID,
+                                     prevWidth, prevHeight, prevVsyncHz, prevVsyncInterval);
+                    announcePowered(true);
+                    armFallbackVsync();
+                } else {
+                    handleHotplugOnGate(false);
                 }
                 return kIOReturnNotReady;
             }
+        }
+        publishModeState(idx, m, timingID, colorID, m.hActive, m.vActive, nextHz, nextInterval);
+        if (timingChanged) {
             announcePowered(true);
             armFallbackVsync();
             IOLog("PadExternalDisplay: mode switch -> %ux%u@%uHz (timingID=%u)\n",

@@ -31,6 +31,8 @@ extern "C" {
 #include "QcomRpmh.h"
 }
 #include "PadDp.h"
+#include "PadAudio.h"
+extern "C" bool opd2404_system_sleep_in_progress(void);
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void opd2404_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_PadAudioService.cpp");
@@ -74,6 +76,8 @@ constexpr uint32_t kLeadFrames = PAD_AUDIO_OUT_LATENCY_FRAMES;            // 70 
 constexpr uint32_t kKeepMs = 5000u;
 constexpr uint32_t kMsgRing = 64u;
 constexpr uint32_t kMsgMax = 128u;
+constexpr uint32_t kQuietDp = 1u, kQuietSystem = 2u;
+constexpr uint32_t kSpeakerPlayFirst[2] = { PAD_AR_SG_PLAY, PAD_AR_SG_SPEAKER };
 constexpr uint32_t kMicUp[2] = { PAD_AR_SG_MIC, PAD_AR_SG_CAPTURE };
 constexpr uint32_t kMicDown[2] = { PAD_AR_SG_CAPTURE, PAD_AR_SG_MIC };
 constexpr uint32_t kDpUp[2] = { PAD_AR_SG_DP_DEV, PAD_AR_SG_DP_PLAY };
@@ -199,6 +203,13 @@ struct AudioState {
 
     IOLock *lock = nullptr;
     bool controlPending = false;
+    thread_t worker = THREAD_NULL;
+    // Only the audio worker manipulates graphs. Requesters wait on quietAck
+    // with the queue lock dropped, never on the GLINK receive path.
+    uint32_t quietMask = 0, quietAck = 0, quietFailed = 0;
+    uint64_t quietEpoch[2]{};
+    uint32_t speakerStop = 0, micStop = 0, dpStop = 0, hphStop = 0;
+    bool ampsLive = false, hphLive = false;
     struct { uint32_t length; uint64_t host; uint8_t data[kMsgMax]; } ring[kMsgRing]{};
     uint32_t ringHead = 0, ringCount = 0;
 
@@ -244,6 +255,10 @@ struct AudioState {
     bool dpReady = false, dpRunning = false;
     uint64_t dpNext = 0, dpDone = 0, dpFirst = 0, dpStopAsked = 0;
     uint32_t dpInFlight = 0;
+    // The wire token is never reset or reused, even after a failed send.
+    uint32_t dpToken = 0, dpPending[kDpSlots]{};
+    uint64_t dpSubmittedMs[kDpSlots]{};
+    bool dpFault = false;
     int64_t dpBaseLead = 0;
 
     // USB-C Analog Headset (WCD939x RX SoundWire + LPASS RX Macro + AudioReach CODEC_DMA_SINK + WCD-USBSS)
@@ -409,6 +424,7 @@ bool runCommand(uint32_t length, const uint8_t *packet, uint32_t opcode)
         // PREPARE/START are issued once per subgraph. A delayed response
         // from a previous command with the same opcode cannot satisfy this one.
         if (a.token != gAudio.token) continue;
+        if (opcode == PAD_AR_OP_GRAPH_STOP && a.src_port != PAD_AR_APM_IID) continue;
         if (a.opcode == PAD_AR_OP_MEM_MAP_DONE && opcode == PAD_AR_OP_MEM_MAP) {
             gAudio.handle = a.handle;
             return true;
@@ -764,12 +780,14 @@ void powerUpAmps()
     gAudio.ampsLocked = locked;
 }
 
-void powerDownAmps()
+bool powerDownAmps()
 {
+    bool ok = true;
     for (unsigned i = 0; i < PAD_AW_AMPS; ++i) {
         if (!(gAudio.ampsFound & (1u << i))) continue;
-        (void)pad_aw_power_down_amp(&kAwIo, i);
+        if (pad_aw_power_down_amp(&kAwIo, i) != 0) ok = false;
     }
+    return ok;
 }
 
 void refreshAmpStatus()
@@ -1265,10 +1283,24 @@ void serviceSpeakerOutput()
     pumpSpeakerOutput();
 }
 
+// Track STOP by subgraph, including partially started pairs. A timeout
+// does not transfer ownership back to the host. Retry only missing ACKs.
+bool stopGraphs(uint32_t &pending, const uint32_t down[2])
+{
+    uint8_t b[GPR_MAX_PACKET];
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!(pending & (1u << i))) continue;
+        if (runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token,
+                                           PAD_AR_OP_GRAPH_STOP, down[i]), b, PAD_AR_OP_GRAPH_STOP))
+            pending &= ~(1u << i);
+    }
+    return !pending;
+}
+
 void updateAdspActive()
 {
     if (opd2404_adsp_audio_set_active)
-        opd2404_adsp_audio_set_active(gAudio.running || gAudio.capturing || gAudio.dpRunning || gAudio.hphRunning);
+        opd2404_adsp_audio_set_active(gAudio.speakerStop || gAudio.micStop || gAudio.dpStop || gAudio.hphStop);
 }
 
 void syncCapture()
@@ -1295,20 +1327,35 @@ bool askCapture(uint64_t n)
     return true;
 }
 
+bool stopInput()
+{
+    if (!gAudio.micStop) return true;
+    gAudio.capturing = false;
+    gAudio.dsp.in_gain_primed = 0u;
+    __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    const bool stopped = stopGraphs(gAudio.micStop, kMicDown);
+    updateAdspActive();
+    if (!stopped) return false;
+    gAudio.capInFlight = 0;
+    gAudio.capStops = gAudio.capStops + 1;
+    return true;
+}
+
 void startInput()
 {
-    if (gAudio.capturing || !gAudio.micReady) return;
+    if (gAudio.micStop || gAudio.capturing || !gAudio.micReady) return;
     if (opd2404_adsp_audio_set_active) opd2404_adsp_audio_set_active(true);
     uint8_t b[GPR_MAX_PACKET];
-    for (uint32_t sg : kMicUp) {
-        if (!runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_PREPARE, sg), b, PAD_AR_OP_GRAPH_PREPARE)) {
-            updateAdspActive();
+    for (unsigned idx = 0; idx < 2; ++idx) {
+        gAudio.micStop |= (1u << (1u - idx));
+        if (!runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_PREPARE, kMicUp[idx]), b, PAD_AR_OP_GRAPH_PREPARE)) {
+            (void)stopInput();
             return;
         }
     }
     for (uint32_t sg : kMicUp) {
         if (!runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_START, sg), b, PAD_AR_OP_GRAPH_START)) {
-            updateAdspActive();
+            (void)stopInput();
             return;
         }
     }
@@ -1326,19 +1373,6 @@ void startInput()
     while (gAudio.capInFlight < kInFlight && askCapture(gAudio.capNext)) gAudio.capNext++;
     __atomic_or_fetch(&c->state, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
     gAudio.capStarts = gAudio.capStarts + 1;
-}
-
-void stopInput()
-{
-    if (!gAudio.capturing) return;
-    gAudio.capturing = false;
-    gAudio.dsp.in_gain_primed = 0u;
-    uint8_t b[GPR_MAX_PACKET];
-    for (uint32_t sg : kMicDown)
-        (void)runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_STOP, sg), b, PAD_AR_OP_GRAPH_STOP);
-    __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL);
-    gAudio.capStops = gAudio.capStops + 1;
-    updateAdspActive();
 }
 
 void handleCaptured(const PadArAnswer &a, uint64_t rxHost)
@@ -1383,17 +1417,41 @@ void handleCaptured(const PadArAnswer &a, uint64_t rxHost)
     }
 }
 
+bool stopOutput()
+{
+    if (!(gAudio.speakerStop || gAudio.ampsLive)) return true;
+    gAudio.running = false;
+    if (gAudio.ampsLive && powerDownAmps()) gAudio.ampsLive = false;
+    __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
+    const bool stopped = stopGraphs(gAudio.speakerStop, kSpeakerPlayFirst);
+    updateAdspActive();
+    if (!stopped || gAudio.ampsLive) return false;
+    clearSpeakerQueue();
+    gAudio.stops = gAudio.stops + 1;
+    return true;
+}
+
 void startOutput()
 {
-    if (gAudio.running) return;
+    if (gAudio.ampsLive || gAudio.speakerStop || gAudio.running) return;
     if (opd2404_adsp_audio_set_active) opd2404_adsp_audio_set_active(true);
 
     // Prepare & start AudioReach TDM graphs first so LPAIF Secondary TDM BCLK/WS are live for AW88261 PLL lock!
-    if (!graphLifecycle(PAD_AR_OP_GRAPH_PREPARE) || !graphLifecycle(PAD_AR_OP_GRAPH_START)) {
-        updateAdspActive();
+    uint8_t b[GPR_MAX_PACKET];
+    constexpr uint32_t kSpeakerUp[2] = { PAD_AR_SG_SPEAKER, PAD_AR_SG_PLAY };
+    for (unsigned idx = 0; idx < 2; ++idx) {
+        gAudio.speakerStop |= (1u << (1u - idx));
+        if (!runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_PREPARE, kSpeakerUp[idx]), b, PAD_AR_OP_GRAPH_PREPARE)) {
+            (void)stopOutput();
+            return;
+        }
+    }
+    if (!graphLifecycle(PAD_AR_OP_GRAPH_START)) {
+        (void)stopOutput();
         return;
     }
     IOSleep(5);
+    gAudio.ampsLive = true;
     powerUpAmps();
 
     ShengAudioControl *c = gAudio.ctl;
@@ -1407,17 +1465,6 @@ void startOutput()
     pumpSpeakerOutput();
     __atomic_or_fetch(&c->state, ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
     gAudio.starts = gAudio.starts + 1;
-}
-
-void stopOutput()
-{
-    if (!gAudio.running) return;
-    gAudio.running = false;
-    powerDownAmps();
-    graphLifecycle(PAD_AR_OP_GRAPH_STOP);
-    __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioOutputRunning, __ATOMIC_ACQ_REL);
-    gAudio.stops = gAudio.stops + 1;
-    updateAdspActive();
 }
 
 // ---- DisplayPort External Audio (AudioReach DISPLAY_PORT-RX + DPTX0) ----
@@ -1464,6 +1511,8 @@ bool submitDpPeriod(uint64_t seqId, uint64_t startFrame, bool silence, bool fade
 {
     uint8_t b[GPR_MAX_PACKET];
     const uint32_t slot = static_cast<uint32_t>(seqId % kDpSlots);
+    if (gAudio.dpPending[slot] || gAudio.dpToken == UINT32_MAX) return false;
+    const uint32_t token = ++gAudio.dpToken;
     int16_t *dst = reinterpret_cast<int16_t *>(gAudio.bufferVa + kDpOffset + slot * kDpSlotStride);
     int32_t peak = 0;
     if (silence) {
@@ -1502,9 +1551,11 @@ bool submitDpPeriod(uint64_t seqId, uint64_t startFrame, bool silence, bool fade
         }
     }
     cacheClean(dst, kDpBytes);
-    if (!sendPacket(b, pad_ar_dp_write(b, sizeof(b), kPort, static_cast<uint32_t>(seqId),
+    if (!sendPacket(b, pad_ar_dp_write(b, sizeof(b), kPort, token,
                                        gAudio.dspAddr + kDpOffset + slot * kDpSlotStride, gAudio.handle, kDpBytes)))
         return false;
+    gAudio.dpPending[slot] = token;
+    gAudio.dpSubmittedMs[slot] = nowMs();
     gAudio.dpSent = gAudio.dpSent + 1;
     gAudio.dpInFlight++;
     return true;
@@ -1514,7 +1565,7 @@ void pumpDpOutput()
 {
     auto &st = gAudio.outSync[PadAudioClkDp];
     const bool requested = (__atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE) & PadAudioDpRunning) != 0;
-    while (gAudio.dpRunning && gAudio.dpInFlight < kInFlight) {
+    while (gAudio.dpRunning && !gAudio.dpFault && gAudio.dpInFlight < kInFlight) {
         if (!requested) {
             if (st.fadeOutPending && st.dmaLatched) {
                 if (!submitDpPeriod(gAudio.dpNext, st.readFrame, false, false, true)) break;
@@ -1546,25 +1597,43 @@ void pumpDpOutput()
     }
 }
 
+bool stopDpOutput()
+{
+    if (!(gAudio.dpStop || gAudio.dpFault)) return true;
+    gAudio.dpRunning = false;
+    __atomic_and_fetch(&gAudio.ctl->state, ~PadAudioDpRunning, __ATOMIC_ACQ_REL);
+    const bool stopped = stopGraphs(gAudio.dpStop, kDpDown);
+    updateAdspActive();
+    if (!stopped) return false;
+    // Only an acknowledged STOP of both subgraphs fences old DMA.
+    memset(gAudio.dpPending, 0, sizeof(gAudio.dpPending));
+    gAudio.dpInFlight = 0;
+    gAudio.dpFault = !opd2404_dp_audio_shutdown();
+    if (gAudio.dpFault) return false;
+    if (gAudio.dpToken == UINT32_MAX) gAudio.dpToken = 0;
+    gAudio.dpStops = gAudio.dpStops + 1;
+    return true;
+}
+
 void startDpOutput()
 {
-    if (gAudio.dpRunning || !gAudio.dpReady) return;
+    if (gAudio.dpFault || gAudio.dpToken == UINT32_MAX || gAudio.dpInFlight ||
+        gAudio.dpStop || gAudio.dpRunning || !gAudio.dpReady) return;
     if (!opd2404_dp_audio_is_available() || !opd2404_dp_audio_prepare(kOutChannels)) return;
     if (opd2404_adsp_audio_set_active) opd2404_adsp_audio_set_active(true);
     uint8_t b[GPR_MAX_PACKET];
-    for (uint32_t sg : kDpUp) {
-        if (!runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_PREPARE, sg), b, PAD_AR_OP_GRAPH_PREPARE)) {
+    for (unsigned idx = 0; idx < 2; ++idx) {
+        gAudio.dpStop |= (1u << (1u - idx));
+        if (!runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_PREPARE, kDpUp[idx]), b, PAD_AR_OP_GRAPH_PREPARE)) {
             gAudio.dpLastStatus = gAudio.lastStatus;
-            opd2404_dp_audio_shutdown();
-            updateAdspActive();
+            (void)stopDpOutput();
             return;
         }
     }
     for (uint32_t sg : kDpUp) {
         if (!runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_START, sg), b, PAD_AR_OP_GRAPH_START)) {
             gAudio.dpLastStatus = gAudio.lastStatus;
-            opd2404_dp_audio_shutdown();
-            updateAdspActive();
+            (void)stopDpOutput();
             return;
         }
     }
@@ -1573,24 +1642,11 @@ void startDpOutput()
     resetOutStreamSync(PadAudioClkDp, false);
     gAudio.dpNext = gAudio.dpDone = gAudio.dpFirst = 0;
     gAudio.dpCtl->dp_out_frames = 0;
-    gAudio.dpInFlight = 0;
+    gAudio.dpFault = false;
     gAudio.dpRunning = true;
     pumpDpOutput();
     __atomic_or_fetch(&gAudio.ctl->state, PadAudioDpRunning, __ATOMIC_ACQ_REL);
     gAudio.dpStarts = gAudio.dpStarts + 1;
-}
-
-void stopDpOutput()
-{
-    if (!gAudio.dpRunning) return;
-    gAudio.dpRunning = false;
-    uint8_t b[GPR_MAX_PACKET];
-    for (uint32_t sg : kDpDown)
-        (void)runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_STOP, sg), b, PAD_AR_OP_GRAPH_STOP);
-    opd2404_dp_audio_shutdown();
-    __atomic_and_fetch(&gAudio.ctl->state, ~PadAudioDpRunning, __ATOMIC_ACQ_REL);
-    gAudio.dpStops = gAudio.dpStops + 1;
-    updateAdspActive();
 }
 
 void refreshDpAvailability()
@@ -1885,9 +1941,10 @@ void pumpHphOutput()
     }
 }
 
-void setHphCodecPower(bool on)
+bool setHphCodecPower(bool on)
 {
-    if (!gAudio.wcdRxDev || !gAudio.swrRx.va) return;
+    if (!gAudio.wcdRxDev || !gAudio.swrRx.va) return false;
+    bool ok = true;
     const uint8_t dev = gAudio.wcdRxDev;
     const uintptr_t m = gAudio.swrRx.va;
     if (on) {
@@ -1907,34 +1964,52 @@ void setHphCodecPower(bool on)
         rxSwrUpdate(dev, 0x3009u, 0xc0u, 0xc0u); // HPHL_ENABLE | HPHR_ENABLE
         IOSleep(10);
     } else {
-        rxSwrUpdate(dev, 0x3009u, 0xc0u, 0x00u); // disable HPHL/HPHR PA
+        ok &= rxSwrUpdate(dev, 0x3009u, 0xc0u, 0x00u); // disable HPHL/HPHR PA
         IOSleep(7);
-        rxSwrUpdate(dev, 0x3009u, 0x30u, 0x00u); // disable REF
-        rxSwrUpdate(dev, 0x3416u, 0x03u, 0x00u); // disable RX_EN
+        ok &= rxSwrUpdate(dev, 0x3009u, 0x30u, 0x00u); // disable REF
+        ok &= rxSwrUpdate(dev, 0x3416u, 0x03u, 0x00u); // disable RX_EN
         for (uint16_t bank = 0; bank <= 0x10u; bank += 0x10u)
-            rxSwrWrite(dev, static_cast<uint16_t>(0x120u + bank), 0x00u);
+            ok &= rxSwrWrite(dev, static_cast<uint16_t>(0x120u + bank), 0x00u);
     }
+    return ok;
+}
+
+bool stopHphOutput()
+{
+    if (!(gAudio.hphStop || gAudio.hphLive)) return true;
+    gAudio.hphRunning = false;
+    if (gAudio.hphLive && setHphCodecPower(false)) gAudio.hphLive = false;
+    __atomic_and_fetch(&gAudio.ctl->state, ~PadAudioHphRunning, __ATOMIC_ACQ_REL);
+    const bool stopped = stopGraphs(gAudio.hphStop, kHphDown);
+    updateAdspActive();
+    if (!stopped || gAudio.hphLive) return false;
+    gAudio.hphInFlight = 0;
+    gAudio.hphStops = gAudio.hphStops + 1;
+    return true;
 }
 
 void startHphOutput()
 {
-    if (gAudio.hphRunning || !gAudio.hphReady || !__atomic_load_n(&gAudio.hphPlugged, __ATOMIC_ACQUIRE)) return;
+    if (gAudio.hphLive || gAudio.hphStop || gAudio.hphRunning || !gAudio.hphReady ||
+        !__atomic_load_n(&gAudio.hphPlugged, __ATOMIC_ACQUIRE)) return;
     if (opd2404_adsp_audio_set_active) opd2404_adsp_audio_set_active(true);
     uint8_t b[GPR_MAX_PACKET];
-    for (uint32_t sg : kHphUp) {
-        if (!runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_PREPARE, sg), b, PAD_AR_OP_GRAPH_PREPARE)) {
+    for (unsigned idx = 0; idx < 2; ++idx) {
+        gAudio.hphStop |= (1u << (1u - idx));
+        if (!runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_PREPARE, kHphUp[idx]), b, PAD_AR_OP_GRAPH_PREPARE)) {
             gAudio.hphLastStatus = gAudio.lastStatus;
-            updateAdspActive();
+            (void)stopHphOutput();
             return;
         }
     }
     for (uint32_t sg : kHphUp) {
         if (!runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_START, sg), b, PAD_AR_OP_GRAPH_START)) {
             gAudio.hphLastStatus = gAudio.lastStatus;
-            updateAdspActive();
+            (void)stopHphOutput();
             return;
         }
     }
+    gAudio.hphLive = true;
     setHphCodecPower(true);
     memset(gAudio.hphOut, 0, kRingFrames * kOutChannels * 2u);
     gAudio.hphCtl->hph_out_written = 0;
@@ -1948,27 +2023,13 @@ void startHphOutput()
     gAudio.hphStarts = gAudio.hphStarts + 1;
 }
 
-void stopHphOutput()
-{
-    if (!gAudio.hphRunning) return;
-    gAudio.hphRunning = false;
-    setHphCodecPower(false);
-    uint8_t b[GPR_MAX_PACKET];
-    for (uint32_t sg : kHphDown)
-        (void)runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_STOP, sg), b, PAD_AR_OP_GRAPH_STOP);
-    __atomic_and_fetch(&gAudio.ctl->state, ~PadAudioHphRunning, __ATOMIC_ACQ_REL);
-    gAudio.hphStops = gAudio.hphStops + 1;
-    updateAdspActive();
-}
-
 void refreshHphAvailability()
 {
     if (!gAudio.ctl || !gAudio.hphCtl) return;
     const bool plugged = __atomic_load_n(&gAudio.hphPlugged, __ATOMIC_ACQUIRE) != 0;
     const bool rev = __atomic_load_n(&gAudio.hphOri, __ATOMIC_ACQUIRE) != 0;
     if (plugged != gAudio.hphMuxApplied) {
-        (void)opd2404_wcd_usbss_set_audio(plugged, rev);
-        gAudio.hphMuxApplied = plugged;
+        if (opd2404_wcd_usbss_set_audio(plugged, rev)) gAudio.hphMuxApplied = plugged;
     }
     const bool avail = gAudio.hphReady && plugged;
     const uint32_t prev = __atomic_load_n(&gAudio.ctl->state, __ATOMIC_ACQUIRE);
@@ -1985,9 +2046,20 @@ void refreshHphAvailability()
 void handleAnswer(const PadArAnswer &a, uint64_t rxHost)
 {
     if (a.opcode == PAD_AR_OP_WRITE_DONE && a.src_port == PAD_AR_IID_DP_SHMEM) {
+        if (!gAudio.dpRunning || gAudio.dpFault || !a.token || a.handle != gAudio.handle ||
+            a.address < gAudio.dspAddr + kDpOffset) return;
+        const uint64_t offset = a.address - (gAudio.dspAddr + kDpOffset);
+        if (offset >= kDpSlots * kDpSlotStride || offset % kDpSlotStride) return;
+        auto &owner = gAudio.dpPending[offset / kDpSlotStride];
+        if (owner != a.token) return;
+        owner = 0;
+        --gAudio.dpInFlight;
         gAudio.dpBack = gAudio.dpBack + 1;
-        if (a.status) gAudio.dpLastStatus = static_cast<int32_t>(a.status);
-        if (gAudio.dpInFlight) gAudio.dpInFlight--;
+        if (a.status) {
+            gAudio.dpLastStatus = static_cast<int32_t>(a.status);
+            gAudio.dpFault = true; // defer STOP until outside runCommand/handleAnswer
+            return;
+        }
         gAudio.dpDone++;
         gAudio.dpCtl->dp_out_frames = (gAudio.dpDone - gAudio.dpFirst) * kPeriodFrames;
         noteWriteDonePacing(PadAudioClkDp, rxHost);
@@ -2021,12 +2093,96 @@ void handleAnswer(const PadArAnswer &a, uint64_t rxHost)
     }
 }
 
+// Request and response use separate generations for PM and mode changes.
+// The worker is the only graph owner, including command-response callbacks.
+bool requestQuiet(uint32_t bit, bool hold)
+{
+    const uint32_t state = __atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE);
+    if (state == 2u) return bit == kQuietSystem || !hold;
+    if (state != 1u || current_thread() == gAudio.worker)
+        return !hold;
+    const unsigned index = bit == kQuietSystem ? 1u : 0u;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(500, kMillisecondScale, &deadline);
+    IOLockLock(gAudio.lock);
+    if (!hold || !(gAudio.quietMask & bit)) {
+        ++gAudio.quietEpoch[index];
+        gAudio.quietAck &= ~bit;
+        gAudio.quietFailed &= ~bit;
+        if (hold) gAudio.quietMask |= bit;
+        else gAudio.quietMask &= ~bit;
+        gAudio.controlPending = true;
+        IOLockWakeup(gAudio.lock, &gAudio.ringCount, false);
+        IOLockWakeup(gAudio.lock, &gAudio.quietAck, false);
+    }
+    const uint64_t epoch = gAudio.quietEpoch[index];
+    while (hold && epoch == gAudio.quietEpoch[index] &&
+           !((gAudio.quietAck | gAudio.quietFailed) & bit) && mach_absolute_time() < deadline)
+        IOLockSleepDeadline(gAudio.lock, &gAudio.quietAck, deadline, THREAD_UNINT);
+    const bool ok = !hold || (epoch == gAudio.quietEpoch[index] &&
+                              (gAudio.quietAck & bit) && mach_absolute_time() <= deadline);
+    IOLockUnlock(gAudio.lock);
+    return ok;
+}
+
+uint32_t serviceQuiet()
+{
+    IOLockLock(gAudio.lock);
+    const uint32_t mask = gAudio.quietMask;
+    const uint32_t pending = mask & ~(gAudio.quietAck | gAudio.quietFailed);
+    const uint64_t epoch[] = { gAudio.quietEpoch[0], gAudio.quietEpoch[1] };
+    IOLockUnlock(gAudio.lock);
+    if (!pending) return mask;
+
+    const bool dp = stopDpOutput();
+    bool all = dp;
+    if (pending & kQuietSystem) {
+        all &= stopInput();
+        all &= stopHphOutput();
+        all &= stopOutput(); // includes SG_PLAY, SG_SPEAKER (TDM) and AW88261
+        // Serialize with a DP worker that entered before the PM flag changed.
+        if (dp) all &= opd2404_dp_audio_shutdown();
+    }
+    IOLockLock(gAudio.lock);
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t bit = 1u << i;
+        if (!(pending & bit) || epoch[i] != gAudio.quietEpoch[i]) continue;
+        if (i ? all : dp) gAudio.quietAck |= bit;
+        else gAudio.quietFailed |= bit;
+    }
+    IOLockWakeup(gAudio.lock, &gAudio.quietAck, false);
+    IOLockUnlock(gAudio.lock);
+    return mask;
+}
+
+void serviceDpOutput()
+{
+    if (!gAudio.dpRunning) return;
+    // A lost completion must not leave the ring permanently wedged. Fence
+    // the old graph before re-priming, even if only one slot timed out.
+    const uint64_t now = nowMs();
+    for (unsigned i = 0; i < kDpSlots; ++i) {
+        if (gAudio.dpPending[i] && now - gAudio.dpSubmittedMs[i] >= 500u)
+            gAudio.dpFault = true;
+    }
+    if (gAudio.dpFault || (gAudio.dpToken == UINT32_MAX && !gAudio.dpInFlight)) {
+        gAudio.dpResyncs = gAudio.dpResyncs + 1;
+        (void)stopDpOutput();
+    } else if (gAudio.dpInFlight < kInFlight) {
+        pumpDpOutput(); // retry an empty or partially submitted batch
+    }
+}
+
 void serveLoop(uint32_t ms)
 {
     const uint64_t end = ms ? nowMs() + ms : 0;
     for (;;) {
         const uint32_t want = __atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE);
-        if (!ms) {
+        const uint32_t quiet = ms ? 0u : serviceQuiet();
+        if (!ms && !(quiet & kQuietSystem) && !opd2404_system_sleep_in_progress()) {
+            if (!gAudio.running && (gAudio.speakerStop || gAudio.ampsLive)) (void)stopOutput();
+            if (!gAudio.capturing && gAudio.micStop) (void)stopInput();
+            if (!gAudio.hphRunning && (gAudio.hphStop || gAudio.hphLive)) (void)stopHphOutput();
             if (want & ShengAudioOutputRunning) {
                 gAudio.stopAsked = 0;
                 auto &st = gAudio.outSync[PadAudioClkSpeaker];
@@ -2063,27 +2219,31 @@ void serveLoop(uint32_t ms)
             } else if (gAudio.capturing) {
                 stopInput();
             }
-            refreshDpAvailability();
-            if (want & PadAudioDpRunning) {
-                gAudio.dpStopAsked = 0;
-                auto &st = gAudio.outSync[PadAudioClkDp];
-                st.fadeOutPending = false;
-                st.idleSilence = false;
-                const uint32_t reqEp = __atomic_load_n(&st.reqEpoch, __ATOMIC_ACQUIRE);
-                if (!gAudio.dpRunning) {
-                    startDpOutput();
-                } else if (reqEp != st.activeEpoch) {
-                    resetOutStreamSync(PadAudioClkDp, true);
-                    gAudio.dpCtl->dp_out_written = 0;
+            if (!(quiet & kQuietDp)) {
+                if (!gAudio.dpRunning && (gAudio.dpStop || gAudio.dpFault)) (void)stopDpOutput();
+                refreshDpAvailability();
+                serviceDpOutput();
+                if (want & PadAudioDpRunning) {
+                    gAudio.dpStopAsked = 0;
+                    auto &st = gAudio.outSync[PadAudioClkDp];
+                    st.fadeOutPending = false;
+                    st.idleSilence = false;
+                    const uint32_t reqEp = __atomic_load_n(&st.reqEpoch, __ATOMIC_ACQUIRE);
+                    if (!gAudio.dpRunning) {
+                        startDpOutput();
+                    } else if (reqEp != st.activeEpoch) {
+                        resetOutStreamSync(PadAudioClkDp, true);
+                        gAudio.dpCtl->dp_out_written = 0;
+                    }
+                } else if (gAudio.dpRunning && !gAudio.dpStopAsked) {
+                    gAudio.dpStopAsked = nowMs();
+                    auto &st = gAudio.outSync[PadAudioClkDp];
+                    if (st.dmaLatched && !st.idleSilence) st.fadeOutPending = true;
+                    else st.idleSilence = true;
+                } else if (gAudio.dpRunning && nowMs() - gAudio.dpStopAsked >= kKeepMs) {
+                    gAudio.dpStopAsked = 0;
+                    stopDpOutput();
                 }
-            } else if (gAudio.dpRunning && !gAudio.dpStopAsked) {
-                gAudio.dpStopAsked = nowMs();
-                auto &st = gAudio.outSync[PadAudioClkDp];
-                if (st.dmaLatched && !st.idleSilence) st.fadeOutPending = true;
-                else st.idleSilence = true;
-            } else if (gAudio.dpRunning && nowMs() - gAudio.dpStopAsked >= kKeepMs) {
-                gAudio.dpStopAsked = 0;
-                stopDpOutput();
             }
             refreshHphAvailability();
             if (want & PadAudioHphRunning) {
@@ -2360,8 +2520,9 @@ bool micInitStream(uint8_t dev, uintptr_t tx, uintptr_t m)
     if (!runCommand(pad_ar_config_mic_device(b, sizeof(b), kPort, ++gAudio.token, &f, 0x3u), b, PAD_AR_OP_SET_CFG)) { gAudio.capStage = -7; return false; }
     if (!runCommand(pad_ar_open_capture_stream(b, sizeof(b), kPort, ++gAudio.token), b, PAD_AR_OP_GRAPH_OPEN)) { gAudio.capStage = -8; return false; }
     if (!runCommand(pad_ar_config_capture_stream(b, sizeof(b), kPort, ++gAudio.token, &f), b, PAD_AR_OP_SET_CFG)) { gAudio.capStage = -9; return false; }
-    for (uint32_t sg : kMicUp) {
-        if (!runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_PREPARE, sg), b, PAD_AR_OP_GRAPH_PREPARE)) {
+    for (unsigned idx = 0; idx < 2; ++idx) {
+        gAudio.micStop |= (1u << (1u - idx));
+        if (!runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_PREPARE, kMicUp[idx]), b, PAD_AR_OP_GRAPH_PREPARE)) {
             gAudio.capStage = -10;
             return false;
         }
@@ -2421,8 +2582,7 @@ bool micInitStream(uint8_t dev, uintptr_t tx, uintptr_t m)
     gAudio.capProbePeakR = peakR;
     gAudio.capProbeMean = samples ? static_cast<uint32_t>(sum / samples) : 0u;
     gAudio.capProbeNonzero = nonzero;
-    for (uint32_t sg : kMicDown)
-        (void)runCommand(pad_ar_graph_command(b, sizeof(b), kPort, ++gAudio.token, PAD_AR_OP_GRAPH_STOP, sg), b, PAD_AR_OP_GRAPH_STOP);
+    if (!stopGraphs(gAudio.micStop, kMicDown)) gAudio.capStage = -13;
     if (gAudio.capStage > 0) gAudio.capStage = 7;
     gAudio.micReady = (gAudio.capStage == 7);
     return gAudio.micReady;
@@ -2554,45 +2714,55 @@ bool publishService()
 
 void audioThread(void *, wait_result_t)
 {
+    gAudio.worker = current_thread();
     thread_set_thread_name(current_thread(), "opd2404-audio");
     const uint64_t start = nowMs();
 
+    auto failBoot = [](int st) {
+        setStage(st);
+        const bool idle = !(gAudio.speakerStop || gAudio.micStop || gAudio.dpStop ||
+                            gAudio.hphStop || gAudio.ampsLive || gAudio.hphLive);
+        __atomic_store_n(&gAudio.serving, idle ? 2u : 0u, __ATOMIC_RELEASE);
+    };
+
     setStage(10);
-    if (!setupBuffer() || !setupShared()) { setStage(-10); return; }
-    if (!setupSmmu()) { setStage(-11); return; }
+    if (!setupBuffer() || !setupShared()) { failBoot(-10); return; }
+    if (!setupSmmu()) { failBoot(-11); return; }
 
     setStage(20);
-    if (!setupPins()) { setStage(-20); return; }
+    if (!setupPins()) { failBoot(-20); return; }
 
     setStage(30);
-    if (!setupClocks()) { setStage(-30); return; }
-    if (!setupBus(0) || !setupBus(1)) { setStage(-31); return; }
+    if (!setupClocks()) { failBoot(-30); return; }
+    if (!setupBus(0) || !setupBus(1)) { failBoot(-31); return; }
 
     setStage(40);
-    if (!setupAmps()) { setStage(-40); return; }
+    if (!setupAmps()) { failBoot(-40); return; }
 
     setStage(50);
     if (!opd2404_adsp_audio_attach || !opd2404_adsp_audio_is_ready || !opd2404_adsp_audio_send) {
-        setStage(-50);
+        failBoot(-50);
         return;
     }
     opd2404_adsp_audio_attach(dspReceive, nullptr);
     const uint64_t waitEnd = nowMs() + 60000ULL;
     while (!opd2404_adsp_audio_is_ready()) {
-        if (nowMs() >= waitEnd) { setStage(-51); return; }
+        if (nowMs() >= waitEnd) { failBoot(-51); return; }
         IOSleep(50);
     }
     setStage(52);
     if (opd2404_adsp_audio_set_active) opd2404_adsp_audio_set_active(true);
     if (!openGraphs()) {
         if (opd2404_adsp_audio_set_active) opd2404_adsp_audio_set_active(false);
+        failBoot(gAudio.stage);
         return;
     }
     setStage(54);
     (void)micBringUp();
+    if (gAudio.micStop) (void)stopInput();
     (void)hphBringUp();
     (void)openDpGraphs();
-    if (opd2404_adsp_audio_set_active) opd2404_adsp_audio_set_active(false);
+    updateAdspActive();
 
     setStage(56);
     if (gAudio.toneMs) playStartupTone();
@@ -2607,8 +2777,7 @@ void audioThread(void *, wait_result_t)
     refreshHphAvailability();
     __atomic_store_n(&gAudio.serving, 1u, __ATOMIC_RELEASE);
     if (!publishService()) {
-        __atomic_store_n(&gAudio.serving, 0u, __ATOMIC_RELEASE);
-        setStage(-58);
+        failBoot(-58);
         return;
     }
     gAudio.bootMs = static_cast<uint32_t>(nowMs() - start);
@@ -2617,9 +2786,19 @@ void audioThread(void *, wait_result_t)
 }
 } // namespace
 
+extern "C" bool opd2404_audio_system_sleep(bool sleep)
+{
+    return requestQuiet(kQuietSystem, sleep);
+}
+
+extern "C" bool opd2404_audio_dp_quiesce(bool hold)
+{
+    return requestQuiet(kQuietDp, hold);
+}
+
 extern "C" IOBufferMemoryDescriptor *opd2404_audio_memory(uint32_t type)
 {
-    if (!__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) return nullptr;
+    if (__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE) != 1u) return nullptr;
     IOBufferMemoryDescriptor *m = (type == ShengAudioMemoryControl)  ? gAudio.control.get() :
                                   (type == ShengAudioMemoryOutput)   ? gAudio.outRing.get() :
                                   (type == ShengAudioMemoryInput)    ? gAudio.inRing.get()  :
@@ -2669,7 +2848,7 @@ static void audioRefStop(unsigned idx, uint32_t bit)
 
 extern "C" int opd2404_audio_request(uint32_t selector)
 {
-    if (!__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) return -1;
+    if (__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE) != 1u) return -1;
     IOLockLock(gAudio.lock);
     switch (selector) {
     case ShengAudioStartOutput:  audioRefStart(0u, ShengAudioOutputRunning, true, PadAudioClkSpeaker); break;
@@ -2713,7 +2892,7 @@ extern "C" void opd2404_audio_start(void)
 
 extern "C" unsigned opd2404_audio_dsp_get(char *out, size_t room)
 {
-    if (!__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE)) return 0;
+    if (__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE) != 1u) return 0;
     const PadAudioDspRuntime rt = readDspRuntime();
     return pad_audio_dsp_format_status(&gAudio.dsp, &rt, out, room);
 }
@@ -2727,7 +2906,7 @@ extern "C" void opd2404_audio_session_released()
 
 extern "C" int opd2404_audio_dsp_set(const char *cmd)
 {
-    if (!__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE) || !cmd) return -1;
+    if (__atomic_load_n(&gAudio.serving, __ATOMIC_ACQUIRE) != 1u || !cmd) return -1;
     lockDspParams();
     PadAudioDspParams next = gAudio.pendingDspParams;
     const int rc = pad_audio_dsp_parse_cmd(&next, cmd);

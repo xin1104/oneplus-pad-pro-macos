@@ -37,7 +37,6 @@ static constexpr uint32_t kPadGmuRegRbbmIntUnmasked = 0x23b15u;
 static uint32_t padA750IfpcState, padA750IfpcHfiError, padA750IfpcActive, padA750IfpcPaused;
 static volatile uint32_t padA750ResetInProgress;
 static uint32_t padA750ResetOobHeld;
-static uint32_t padA750ResetOobSleeping;
 static uint64_t padA750IfpcCount;
 static uint32_t padA750GfxPwrClkStatus;
 static IOSimpleLock *padA750KeepaliveLock;
@@ -160,9 +159,11 @@ static int padA750FenceStatus(void *cookie, int clear, uint32_t *status)
         return 1;
     }
     if (!__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&padA750ResetOobSleeping, __ATOMIC_ACQUIRE)) {
-        // When IFPC is inactive and post-reset OOB_GPU is held, GX never collapses
-        // and the AHB fence remains open.
+        (__atomic_load_n(&padA750IfpcState, __ATOMIC_ACQUIRE) != 2u ||
+         __atomic_load_n(&padA750ResetOobHeld, __ATOMIC_ACQUIRE)) &&
+        !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) {
+        // Boot without IFPC holds OOB for the lifetime of the service. After
+        // IFPC has been disabled by reset, require the reset owner's hold.
         *status = 0u;
         return 0;
     }
@@ -652,15 +653,22 @@ static IOReturn padInitializeA750Cp(PadA750CpObservation &seen, bool restarting 
     if (rd(kGbifQsbSide0, qsbBefore) ||
         wr(kGbifQsbSide0 + 0u, kGbifQsbSideVal) || wr(kGbifQsbSide0 + 1u, kGbifQsbSideVal) ||
         wr(kGbifQsbSide0 + 2u, kGbifQsbSideVal) || wr(kGbifQsbSide0 + 3u, kGbifQsbSideVal) ||
-        rd(kGbifQsbSide0, qsbAfter) ||
         rd(kGbifCxConfig, cxBefore) ||
         wr(kGbifCxConfig, (cxBefore & ~(7u << 29)) | (1u << 29)) ||
-        rd(kGbifCxConfig, cxAfter))
+        rd(kGbifCxConfig, cxAfter) || rd(kGbifQsbSide0, qsbAfter))
         return kIOReturnIOError;
+    // A successful bus write need not have reached GBIF. Check every side,
+    // but compare only the field we own in the shared CX register.
+    bool gbifOk = qsbAfter == kGbifQsbSideVal && (cxAfter >> 29) == 1u;
+    for (unsigned side = 1; side < 4; ++side) {
+        uint32_t value = 0;
+        if (rd(kGbifQsbSide0 + side, value) || value != kGbifQsbSideVal) gbifOk = false;
+    }
     __atomic_store_n(&padA750GbifQsb0Before, qsbBefore, __ATOMIC_RELEASE);
     __atomic_store_n(&padA750GbifQsb0After, qsbAfter, __ATOMIC_RELEASE);
     __atomic_store_n(&padA750GbifCxBefore, cxBefore, __ATOMIC_RELEASE);
     __atomic_store_n(&padA750GbifCxAfter, cxAfter, __ATOMIC_RELEASE);
+    if (!gbifOk) return kIOReturnIOError;
     if (wr(PAD_CP_RBBM_INT_0_MASK, 0) || wr(PAD_CP_GBIF_HALT, 0) || wr(PAD_CP_RBBM_GBIF_HALT, 0) ||
         wr(PAD_CP_RBBM_GBIF_CLIENT_QOS_CNTL, 0x02120212) || wr(PAD_CP_UCHE_GBIF_GX_CONFIG, 0x010240e0) ||
         wr(PAD_CP_RBBM_PERFCTR_GPU_BUSY_MASKED, UINT32_MAX) ||

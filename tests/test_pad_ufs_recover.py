@@ -22,7 +22,18 @@ def newest_driver():
 class UfsReset(unittest.TestCase):
     def build(self, directory, source, *flags):
         binary = Path(directory) / (source.stem + (".exe" if os.name == "nt" else ""))
-        subprocess.run([CXX, "-std=c++17", "-g", "-O1", "-Wall", "-I", str(directory), *flags, str(source), "-o", str(binary)], check=True)
+        compiler = CXX
+        extra = []
+        if os.uname().sysname == "Darwin" if hasattr(os, "uname") else False:
+            has_san = any(str(f).startswith("-fsanitize=") for f in flags)
+            if has_san and "CXX" not in os.environ:
+                san_cxx = os.environ.get("PAD_SIM_SANITIZE_CXX") or "/opt/homebrew/opt/llvm/bin/clang++"
+                if Path(san_cxx).exists():
+                    compiler = san_cxx
+                    sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+                    extra = ["-isysroot", sdk]
+        subprocess.run([compiler, "-std=c++17", "-g", "-O1", "-Wall", *extra,
+                        "-I", str(directory), *flags, str(source), "-o", str(binary)], check=True)
         return binary
 
     @unittest.skipUnless(shutil.which(CXX), "C++ compiler required")
@@ -64,6 +75,10 @@ class UfsReset(unittest.TestCase):
             source = ROOT / "tests/pad_ufs_recover.cpp"
             seconds = os.environ.get("PAD_UFS_SECONDS", "20")
             binary = self.build(directory, source, "-fsanitize=address,undefined", "-pthread", "-Wno-unused", "-Wno-attributes")
+            marker = subprocess.run([binary, "1", "1", "silent-marker"], stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, timeout=10)
+            self.assertEqual(marker.returncode, 0, marker.stdout[-2000:])
+            self.assertTrue(marker.stdout.endswith("ok\n"), marker.stdout[-2000:])
             runs = [subprocess.Popen([binary, seconds, seed], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for seed in ("1", "2", "3")]
             runs += [subprocess.Popen([binary, "1", seed, how], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                      for seed in ("1", "2", "3") for how in ("chip", "link")]

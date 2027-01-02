@@ -26,6 +26,9 @@
 #include "PadQupSerialVote.h"
 
 extern "C" {
+bool opd2404_system_sleep_in_progress(void) __attribute__((weak_import));
+bool opd2404_usb_port_ready(void) __attribute__((weak_import));
+bool opd2404_audio_dp_quiesce(bool hold) __attribute__((weak_import));
 void qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) __attribute__((weak_import));
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) __attribute__((weak_import));
 bool native_ufs_dpu_smmu_rearm(void) __attribute__((weak_import));
@@ -404,6 +407,7 @@ struct DpState {
     uint8_t altHpdIrq = 0;
     uint32_t altW0 = 0, altW1 = 0, altW2 = 0, altW3 = 0;
     bool dirty = false;
+    bool sinkChanged = false; // Remember a low/high pulse even between worker polls.
 
     // Controller / PHY / Link / EDID state
     int stage = 0;
@@ -433,6 +437,29 @@ struct DpState {
     bool activeModeValid = false;
 
     bool trained = false;
+    bool dpuActive = false;
+    uint32_t readySnap = 0; // Bit 0 = ready (trained && !sinkChanged && activeModeValid), Bit 1 = active (trained && dpuActive)
+    inline void syncReadySnap() {
+        const uint32_t r = (trained && !sinkChanged && activeModeValid) ? 1u : 0u;
+        const uint32_t a = (trained && dpuActive) ? 2u : 0u;
+        __atomic_store_n(&readySnap, r | a, __ATOMIC_RELEASE);
+    }
+    inline void setTrained(bool v) {
+        __atomic_store_n(&trained, v, __ATOMIC_RELEASE);
+        syncReadySnap();
+    }
+    inline void setSinkChanged(bool v) {
+        __atomic_store_n(&sinkChanged, v, __ATOMIC_RELEASE);
+        syncReadySnap();
+    }
+    inline void setActiveModeValid(bool v) {
+        __atomic_store_n(&activeModeValid, v, __ATOMIC_RELEASE);
+        syncReadySnap();
+    }
+    inline void setDpuActive(bool v) {
+        __atomic_store_n(&dpuActive, v, __ATOMIC_RELEASE);
+        syncReadySnap();
+    }
     bool crOk = false, eqOk = false;
     uint32_t linkRateKhz = 0; // 162000, 270000, 540000, 810000
     uint8_t linkLanes = 0;    // 1, 2, 4
@@ -445,10 +472,12 @@ struct DpState {
     uint32_t pixelM = 0, pixelN = 0;
 
     // SM8650 DPU INTF_0 second scanout pipeline state
-    bool dpuActive = false;
     bool dpuRestarting = false;
     bool dpuDual = false;
     bool dpuNeedDualCleanup = false;
+    bool modeSwitchActive = false;
+    bool modeSwitchAudioHeld = false;
+    uint32_t modeSwitchGen = 0;
     uint32_t dpuWidth = 0, dpuHeight = 0, dpuIova = 0, dpuStride = 0;
     uint32_t dpuFlips = 0;
     OSSharedPtr<IOBufferMemoryDescriptor> testBuf;
@@ -462,12 +491,16 @@ struct DpState {
     bool extAttached = false;
     bool manualDisabled = false;
 
-    // Live DPCD / Sink CRC diagnostic capture (cmd=24)
+    // Live DPCD / Sink CRC diagnostic capture (cmd=24) & warm-reboot lock verification
     uint8_t diag200[8] = {};
     uint8_t diag100[9] = {};
     uint8_t diagCrc[7] = {};
     uint8_t diagPwr = 0;
     uint32_t diagSeq = 0;
+    uint32_t warmSinkResets = 0;
+    uint32_t verifyOk = 0;
+    uint32_t verifyRetrains = 0;
+    uint8_t verifyPendingTicks = 0;
 
     // DisplayPort audio state (CEA-861 EDID + DPTX0 audio SDP/ACR/CFG engine)
     bool audioBasic = false;
@@ -475,6 +508,7 @@ struct DpState {
     bool audioLpcm48k = false;
     bool audioForce = false;
     bool audioEnabled = false;
+    bool audioChanging = false;
     uint8_t audioSadCount = 0;
     uint8_t audioMaxCh = 0;
     uint32_t audioChannels = 0;
@@ -485,6 +519,12 @@ struct DpState {
 DpState gDp;
 // Published once, never freed. Keep the governor independent of driver startup.
 IOLock *gDdrDpLock = nullptr;
+
+// The USB owner may still be refreshing connector status after PM opens.
+bool dpHardwareBlocked() {
+    return (&opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress()) ||
+           (&opd2404_usb_port_ready && !opd2404_usb_port_ready());
+}
 
 // ---------------------------------------------------------------------------
 // MMIO Helpers
@@ -1295,7 +1335,7 @@ bool dpReadEdidBlock(unsigned blockIdx, uint8_t out[128]) {
     const uint8_t baseOff = static_cast<uint8_t>((blockIdx & 1u) * 128u);
     for (unsigned off = 0; off < 128u; off += 16u) {
         if (seg > 0) {
-            dpI2cWriteByte(0x30u, seg, true);
+            if (!dpI2cWriteByte(0x30u, seg, true)) return false;
         }
         if (!dpI2cWriteByte(0x50u, static_cast<uint8_t>(baseOff + off), true)) {
             return false;
@@ -1313,7 +1353,11 @@ bool dpReadEdidBlock(unsigned blockIdx, uint8_t out[128]) {
 // EDID Parser (Base 128B + CEA-861 DTDs & Standard Modes)
 // ---------------------------------------------------------------------------
 void addModeUnique(const PadDpTiming &m) {
-    if (!m.hActive || !m.vActive || !m.pixelClockKhz || m.hActive > 4096 || m.vActive > 2160) return;
+    // INTF_0 runs at two pixels per clock. Do not truncate odd syncs or invent back porches.
+    if (!m.hActive || !m.vActive || !m.pixelClockKhz || m.hActive > 3840 || m.vActive > 2160 ||
+        ((m.hActive | m.hBlank | m.hFrontPorch | m.hSyncWidth) & 1u) ||
+        !m.hFrontPorch || !m.hSyncWidth || !m.vFrontPorch || !m.vSyncWidth ||
+        m.hBlank <= m.hFrontPorch + m.hSyncWidth || m.vBlank <= m.vFrontPorch + m.vSyncWidth) return;
     if (m.refreshHz < 24 || m.refreshHz > 165) return;
     for (unsigned i = 0; i < gDp.modeCount; ++i) {
         if (gDp.modes[i].hActive == m.hActive &&
@@ -1341,21 +1385,51 @@ void parseDtd(const uint8_t d[18], bool preferred) {
     m.hSyncWidth  = static_cast<uint16_t>(d[9] | ((d[11] & 0x30u) << 4));
     m.vFrontPorch = static_cast<uint16_t>((d[10] >> 4) | ((d[11] & 0x0cu) << 2));
     m.vSyncWidth  = static_cast<uint16_t>((d[10] & 0x0fu) | ((d[11] & 0x03u) << 4));
-    // Interlaced bit (d[17] bit 7) skipped
-    if (d[17] & 0x80u) return;
-    if ((d[17] & 0x18u) == 0x18u) { // Digital separate sync
-        m.hSyncNeg = (d[17] & 0x02u) ? 0u : 1u;
-        m.vSyncNeg = (d[17] & 0x04u) ? 0u : 1u;
-    }
+    // Progressive, non-stereo, digital separate sync only (EDID 1.4: bit 0 is don't-care when bits 6:5 == 00).
+    if ((d[17] & 0xf8u) != 0x18u) return;
+    m.hSyncNeg = (d[17] & 0x02u) ? 0u : 1u;
+    m.vSyncNeg = (d[17] & 0x04u) ? 0u : 1u;
     const uint64_t hTot = static_cast<uint64_t>(m.hActive) + m.hBlank;
     const uint64_t vTot = static_cast<uint64_t>(m.vActive) + m.vBlank;
     if (!hTot || !vTot) return;
-    m.refreshHz = static_cast<uint16_t>((static_cast<uint64_t>(m.pixelClockKhz) * 1000ULL + (hTot * vTot) / 2ULL) / (hTot * vTot));
+    const uint64_t hz = (m.pixelClockKhz * 1000ULL + hTot * vTot / 2ULL) / (hTot * vTot);
+    if (hz > 165u) return;
+    m.refreshHz = static_cast<uint16_t>(hz);
     m.preferred = preferred ? 1u : 0u;
     addModeUnique(m);
 }
 
-void parseEdid(const uint8_t *edid, unsigned len) {
+// CTA Video Data Blocks only. YCbCr 4:2:0-only descriptors are extended
+// blocks, and VICs >= 193 are not native-flag aliases of lower VICs.
+void parseSvd(uint8_t svd) {
+    const bool native = svd >= 129u && svd <= 192u;
+    const uint8_t vic = native ? (svd & 0x7fu) : svd;
+    PadDpTiming m{};
+    switch (vic) {
+        case 4:  m = { 74250, 1280,  370,  110, 40,  720, 30, 5,  5, 60, 0, 0, 0}; break;
+        case 19: m = { 74250, 1280,  700,  440, 40,  720, 30, 5,  5, 50, 0, 0, 0}; break;
+        case 16: m = {148500, 1920,  280,   88, 44, 1080, 45, 4,  5, 60, 0, 0, 0}; break;
+        case 31: m = {148500, 1920,  720,  528, 44, 1080, 45, 4,  5, 50, 0, 0, 0}; break;
+        case 32: m = { 74250, 1920,  830,  638, 44, 1080, 45, 4,  5, 24, 0, 0, 0}; break;
+        case 33: m = { 74250, 1920,  720,  528, 44, 1080, 45, 4,  5, 25, 0, 0, 0}; break;
+        case 34: m = { 74250, 1920,  280,   88, 44, 1080, 45, 4,  5, 30, 0, 0, 0}; break;
+        case 63: m = {297000, 1920,  280,   88, 44, 1080, 45, 4,  5,120, 0, 0, 0}; break;
+        case 64: m = {297000, 1920,  720,  528, 44, 1080, 45, 4,  5,100, 0, 0, 0}; break;
+        case 93: m = {297000, 3840, 1660, 1276, 88, 2160, 90, 8, 10, 24, 0, 0, 0}; break;
+        case 94: m = {297000, 3840, 1440, 1056, 88, 2160, 90, 8, 10, 25, 0, 0, 0}; break;
+        case 95: m = {297000, 3840,  560,  176, 88, 2160, 90, 8, 10, 30, 0, 0, 0}; break;
+        case 96: m = {594000, 3840, 1440, 1056, 88, 2160, 90, 8, 10, 50, 0, 0, 0}; break;
+        case 97: m = {594000, 3840,  560,  176, 88, 2160, 90, 8, 10, 60, 0, 0, 0}; break;
+        default: return;
+    }
+    m.preferred = native;
+    addModeUnique(m);
+}
+
+void clearSinkModes() {
+    gDp.setActiveModeValid(false);
+    gDp.activeMode = {};
+    bzero(gDp.modes, sizeof(gDp.modes));
     gDp.modeCount = 0;
     bzero(gDp.mfgId, sizeof(gDp.mfgId));
     bzero(gDp.monName, sizeof(gDp.monName));
@@ -1367,11 +1441,15 @@ void parseEdid(const uint8_t *edid, unsigned len) {
     gDp.audioLpcm48k = false;
     gDp.audioSadCount = 0;
     gDp.audioMaxCh = 0;
-    if (len < 128) return;
+}
+
+bool parseEdid(const uint8_t *edid, unsigned len) {
+    clearSinkModes();
+    if (len < 128) return false;
 
     // Header check
     static const uint8_t kHdr[8] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
-    if (memcmp(edid, kHdr, 8) != 0) return;
+    if (memcmp(edid, kHdr, 8) != 0) return false;
 
     const uint16_t mfg = static_cast<uint16_t>((edid[8] << 8) | edid[9]);
     gDp.mfgId[0] = static_cast<char>('@' + ((mfg >> 10) & 0x1f));
@@ -1399,8 +1477,8 @@ void parseEdid(const uint8_t *edid, unsigned len) {
         }
     }
 
-    // CEA-861 extension blocks (tag 0x02) -> parse audio data blocks + extra DTDs
-    for (unsigned blk = 1; blk * 128u < len; ++blk) {
+    // Only complete extensions may contribute video, audio or detailed timings.
+    for (unsigned blk = 1; blk < len / 128u; ++blk) {
         const uint8_t *x = edid + blk * 128u;
         if (x[0] == 0x02u && x[2] >= 4u && x[2] <= 127u) {
             if (x[3] & 0x40u) {
@@ -1416,7 +1494,9 @@ void parseEdid(const uint8_t *edid, unsigned len) {
                 const uint8_t tag = (hdr >> 5) & 0x07u;
                 const uint8_t blen = hdr & 0x1fu;
                 if (pos + blen > dtdOff) break;
-                if (tag == 1u) { // CEA-861 Audio Data Block (3-byte SADs)
+                if (tag == 2u && x[1] >= 3u) {
+                    for (unsigned s = 0; s < blen; ++s) parseSvd(x[pos + s]);
+                } else if (tag == 1u) { // CEA-861 Audio Data Block (3-byte SADs)
                     for (unsigned s = 0; s + 3u <= blen; s += 3u) {
                         const uint8_t b0 = x[pos + s];
                         const uint8_t b1 = x[pos + s + 1u];
@@ -1439,25 +1519,37 @@ void parseEdid(const uint8_t *edid, unsigned len) {
         }
     }
 
-    // Add standard fallback 1080p60 / 720p60 if EDID had no valid DTDs
-    if (gDp.modeCount == 0) {
-        PadDpTiming fhd{148500, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 1};
-        addModeUnique(fhd);
-    }
+    return true;
+}
+
+void invalidateEdid() {
+    gDp.setTrained(false);
+    gDp.mainlinkReady = false;
+    bzero(gDp.edid, sizeof(gDp.edid));
+    gDp.edidLen = 0;
+    clearSinkModes();
 }
 
 bool readFullEdid() {
-    bzero(gDp.edid, sizeof(gDp.edid));
-    gDp.edidLen = 0;
-    if (!dpReadEdidBlock(0, gDp.edid)) return false;
+    invalidateEdid();
+    if (!dpReadEdidBlock(0, gDp.edid)) {
+        bzero(gDp.edid, 128);
+        return false;
+    }
     gDp.edidLen = 128;
     unsigned ext = gDp.edid[126];
     if (ext > 3) ext = 3;
     for (unsigned b = 1; b <= ext; ++b) {
-        if (!dpReadEdidBlock(b, gDp.edid + b * 128u)) break;
+        if (!dpReadEdidBlock(b, gDp.edid + b * 128u)) {
+            bzero(gDp.edid + b * 128u, 128u);
+            break;
+        }
         gDp.edidLen = (b + 1u) * 128u;
     }
-    parseEdid(gDp.edid, gDp.edidLen);
+    if (!parseEdid(gDp.edid, gDp.edidLen)) {
+        invalidateEdid();
+        return false;
+    }
     return true;
 }
 
@@ -1591,19 +1683,32 @@ void dpAdjustLevels(const uint8_t st[6], uint8_t lanes, uint8_t &v, uint8_t &p) 
 }
 
 bool dpTrainAt(uint32_t rateKhz, uint8_t lanes, bool reverse) {
-    __atomic_store_n(&gDp.trained, false, __ATOMIC_RELEASE);
+    if (dpHardwareBlocked()) return false;
+    gDp.setTrained(false);
+    gDp.setActiveModeValid(false);
+    gDp.mainlinkReady = false;
     gDp.crOk = false;
     gDp.eqOk = false;
 
     // Tear down any previous link clocks cleanly before reconfiguring PHY PLL (keep AUX alive!)
     if (gDp.linkClkOn) dpCtrlMainlinkDisable();
+    if (dpHardwareBlocked()) return false;
     dispccDisableLinkClks();
     if (gDp.phyPowered) phyPowerOff(true);
     IODelay(1000);
 
+    // On warm reboot the sink may still be latched in D0 with stale RX/clock state
+    // from the previous OS session. Pulse D3 -> 20ms -> D0 to cleanly reset its
+    // DP RX state machine before starting PHY PLL and link training.
+    uint8_t sinkPwr = 0u;
+    if (dpcdRead(0x0600u, &sinkPwr, 1u) && (sinkPwr & 0x07u) == 0x01u) {
+        (void)dpcdWriteByte(0x0600u, 0x02u);
+        IODelay(20000);
+        ++gDp.warmSinkResets;
+    }
     // Wake sink (DP_SET_POWER = D0)
     dpcdWriteByte(0x0600u, 0x01u);
-    IODelay(2000);
+    IODelay(5000);
 
     // 1. Power on QMP DP PHY PLL at requested link rate & lane count
     if (!phyPllEnable(rateKhz, lanes, reverse)) {
@@ -1727,19 +1832,69 @@ bool dpTrainAt(uint32_t rateKhz, uint8_t lanes, bool reverse) {
     if (eqOk) {
         gDp.linkRateKhz = rateKhz;
         gDp.linkLanes = lanes;
-        __atomic_store_n(&gDp.trained, true, __ATOMIC_RELEASE);
+        gDp.setTrained(true);
     }
     return eqOk;
 }
 
-void dpProgramStream(const PadDpTiming &m, bool enableTpg, bool sendVideo = true) {
+// RGB888 plus 5% headroom, in link symbol kHz. Never substitute sink
+// capabilities for the lane count and rate that actually completed training.
+uint32_t linkBudget(uint8_t lanes, uint32_t rate) {
+    if (lanes != 1 && lanes != 2 && lanes != 4) return 0;
+    if (rate != 162000u && rate != 270000u && rate != 540000u && rate != 810000u) return 0;
+    return static_cast<uint32_t>(static_cast<uint64_t>(rate) * lanes * 1000u / 3150u);
+}
+
+bool modeFitsBudget(const PadDpTiming &m, uint8_t lanes, uint32_t rate) {
+    if (gDp.sinkChanged || !m.pixelClockKhz || m.pixelClockKhz > linkBudget(lanes, rate)) return false;
+    for (unsigned i = 0; i < gDp.modeCount; ++i) {
+        const auto &t = gDp.modes[i];
+        if (m.pixelClockKhz == t.pixelClockKhz && m.refreshHz == t.refreshHz &&
+            m.hActive == t.hActive && m.hBlank == t.hBlank && m.hFrontPorch == t.hFrontPorch &&
+            m.hSyncWidth == t.hSyncWidth && m.hSyncNeg == t.hSyncNeg &&
+            m.vActive == t.vActive && m.vBlank == t.vBlank && m.vFrontPorch == t.vFrontPorch &&
+            m.vSyncWidth == t.vSyncWidth && m.vSyncNeg == t.vSyncNeg) return true;
+    }
+    return false;
+}
+
+bool streamAllowed(const PadDpTiming &m) {
+    return gDp.trained && modeFitsBudget(m, gDp.linkLanes, gDp.linkRateKhz);
+}
+
+// DPTX stays enabled from prepare through the final graph STOP ACK.
+// While waiting, the worker must be free to take gDp.lock to shut it down.
+// Block concurrent modesets and revalidate the cable after dropping the lock.
+bool dpQuietLocked() {
+    if (dpHardwareBlocked()) return false;
+    if (gDp.modeSwitchActive) {
+        return !gDp.audioEnabled && gDp.modeSwitchGen == gDp.altCount;
+    }
+    if (gDp.audioChanging) return false;
+    if (!gDp.audioEnabled) return true;
+    if (!&opd2404_audio_dp_quiesce) return false;
+    const uint32_t generation = gDp.altCount;
+    gDp.audioChanging = true;
+    IOLockUnlock(gDp.lock);
+    const bool quiet = opd2404_audio_dp_quiesce(true);
+    (void)opd2404_audio_dp_quiesce(false);
+    IOLockLock(gDp.lock);
+    gDp.audioChanging = false;
+    return quiet && !gDp.audioEnabled && generation == gDp.altCount &&
+           !dpHardwareBlocked();
+}
+
+bool dpProgramStream(const PadDpTiming &m, bool enableTpg, bool sendVideo = true) {
+    if (!streamAllowed(m) || !dpQuietLocked()) return false;
+    gDp.setActiveModeValid(false);
+    gDp.mainlinkReady = false;
     const uintptr_t lnk = gDp.dpLink.va;
     const uintptr_t p0  = gDp.dpP0.va;
 
     // 1. Pixel clock via DISPCC MND from DP0 PHY VCO_DIV_CLK (SM8650 widebus=1 -> pclk / 2!)
     uint32_t pixM = 1, pixN = 1;
     if (!dispccEnablePixelClk(m.pixelClockKhz / 2u, gDp.linkRateKhz, &pixM, &pixN)) {
-        return;
+        return false;
     }
     gDp.pixelM = pixM;
     gDp.pixelN = pixN;
@@ -1882,6 +2037,7 @@ void dpProgramStream(const PadDpTiming &m, bool enableTpg, bool sendVideo = true
     wr32(lnk, kDpMainlinkCtrl, ml | 1u | (1u << 25));
 
     // Enable DP PHY + DP LINK MISR + DP Source Frame RGB CRC (exact stock Android dump: 0x15c=0x101!)
+    if (dpHardwareBlocked()) return false;
     if (gDp.qmpPhy.va) {
         const uintptr_t dpPhy = gDp.qmpPhy.va + kQmpDpPhy;
         wr32(dpPhy, 0xc0u, 3u);
@@ -1898,13 +2054,13 @@ void dpProgramStream(const PadDpTiming &m, bool enableTpg, bool sendVideo = true
         gDp.mainlinkReadyRaw = rd32(lnk, kDpMainlinkReady);
     }
     gDp.activeMode = m;
-    gDp.activeModeValid = true;
+    gDp.setActiveModeValid(true);
+    return true;
 }
 
 // Forward declarations for Block G helpers
 bool ensureMapped();
 bool pickBestModeForBudget(uint8_t maxLanes, uint32_t maxRateKhz, PadDpTiming *out);
-uint32_t chooseLinkRateForMode(const PadDpTiming &m, uint8_t lanes, uint32_t maxRateKhz);
 void dpBringUpLocked(bool enableTpg);
 
 // ---------------------------------------------------------------------------
@@ -1974,7 +2130,7 @@ void dpDpuStopLocked() {
     if (&opd2404_ext_vblank_enable) opd2404_ext_vblank_enable(false);
     if (!gDp.dpuActive || !gDp.mdss.va) {
         if (gDp.dpuActive) (void)opd2404_dpu_power_ref(OPD2404_DPU_CLIENT_DP, false);
-        gDp.dpuActive = false;
+        gDp.setDpuActive(false);
         gDp.dpuDual = false;
         opd2404_dpu_rm_release_dp();
         return;
@@ -2033,7 +2189,7 @@ void dpDpuStopLocked() {
     wr32(m, kDpuMerge3d2 + 0x004u, 0u);
     wr32(m, kDpuIntf0 + 0x25cu, 0xf000fu); // unbind INTF_MUX
     if (wasDual) gDp.dpuNeedDualCleanup = true;
-    gDp.dpuActive = false;
+    gDp.setDpuActive(false);
     gDp.dpuDual = false;
     (void)opd2404_dpu_power_ref(OPD2404_DPU_CLIENT_DP, false);
     opd2404_dpu_rm_release_dp();
@@ -2048,8 +2204,14 @@ bool dpDpuStartLocked(const PadDpTiming &mode, uint32_t iova, uint32_t stride, b
 
     // A stream that was running is cut here, or was stopped right before a mode change.
     // 模式切换失败后回滚时 gDp.trained 可能被上次失败清零，若 cut 为真且已有链路参数，允许进入下方重训练恢复。
-    const bool cut = gDp.dpuActive || gDp.dpuRestarting;
-    if (!gDp.trained && !(cut && gDp.dpcdOk && gDp.linkRateKhz && gDp.linkLanes)) return false;
+    bool cut = gDp.dpuActive || gDp.dpuRestarting;
+    bool canRollbackRetrain = cut && !gDp.trained && gDp.dpcdOk && gDp.linkRateKhz && gDp.linkLanes;
+    if (!gDp.trained && !canRollbackRetrain) return false;
+    if (!modeFitsBudget(mode, gDp.linkLanes, gDp.linkRateKhz) || !dpQuietLocked()) return false;
+    // dpQuietLocked() drops gDp.lock while waiting for audio STOP ACK; re-check live link state after re-acquiring.
+    cut = gDp.dpuActive || gDp.dpuRestarting;
+    canRollbackRetrain = cut && !gDp.trained && gDp.dpcdOk && gDp.linkRateKhz && gDp.linkLanes;
+    if ((!gDp.trained && !canRollbackRetrain) || !modeFitsBudget(mode, gDp.linkLanes, gDp.linkRateKhz)) return false;
     // Stop previous DPU INTF_0 session cleanly before reprogramming timing
     if (gDp.dpuActive) dpDpuStopLocked();
 
@@ -2060,31 +2222,10 @@ bool dpDpuStartLocked(const PadDpTiming &mode, uint32_t iova, uint32_t stride, b
         wr32(gDp.dpLink.va, kDpStateCtrl, 0u);
     }
 
-    // Retrain the link after a stream cut (docks/HDMI bridges lose lock with lanes=0/0 on mode changes
-    // per UniXNU-sheng PR #288) or when the requested mode requires a higher link rate.
-    const uint32_t prevRate = gDp.linkRateKhz;
-    const uint8_t prevLanes = gDp.linkLanes;
-    uint32_t targetRate = prevRate;
-    const uint64_t curCapKhz = (static_cast<uint64_t>(prevRate) * prevLanes * 1000ULL) / 3150ULL;
-    if (mode.pixelClockKhz > curCapKhz) {
-        const uint32_t dpcdMaxRate = bwCodeToLinkRate(gDp.dpcd[1]);
-        const uint32_t needRate = chooseLinkRateForMode(mode, prevLanes, dpcdMaxRate);
-        if (needRate > prevRate && needRate <= dpcdMaxRate) {
-            targetRate = needRate;
-        }
-    }
-    const bool retrained = cut || (targetRate != prevRate);
-    if (retrained) {
-        const bool reverse = (gDp.altOri == 1);
-        if (!dpTrainAt(targetRate, prevLanes, reverse)) {
-            if (targetRate != prevRate) (void)dpTrainAt(prevRate, prevLanes, reverse);
-            return false;
-        }
-    }
-
-    // Program DP pixel clock + MSA + TU + P0 (TPG off, defer SEND_VIDEO until INTF_0 is streaming!)
-    dpProgramStream(mode, false, false);
-    if (!gDp.pixelClkOn) return false;
+    // Bridges can lose lock after a cut. Recheck the actual result in
+    // dpProgramStream before programming any pixel clock, MSA, TU or INTF.
+    if (cut && !dpTrainAt(gDp.linkRateKhz, gDp.linkLanes, gDp.altOri == 1)) return false;
+    if (!dpProgramStream(mode, false, false)) return false;
 
     const bool wasDown = !opd2404_dpu_bus_live();
     const uint32_t liftGenBefore = opd2404_dpu_lift_gen();
@@ -2251,17 +2392,20 @@ bool dpDpuStartLocked(const PadDpTiming &mode, uint32_t iova, uint32_t stride, b
     gDp.mainlinkReady = waitMask(gDp.dpLink.va, kDpMainlinkReady, 1u, 1u, 200, 500);
     gDp.mainlinkReadyRaw = rd32(gDp.dpLink.va, kDpMainlinkReady);
 
-    // Restore DP audio SDP/ACR/CFG registers cleared by dpCtrlSwReset() during mode-switch retrain.
-    if (retrained && gDp.audioEnabled && gDp.mainlinkReady) {
-        (void)dpAudioPrepareLocked(gDp.audioChannels ? gDp.audioChannels : 2u);
-    }
-
-    gDp.dpuActive = true;
+    // The audio worker rechecks live HAL intent, sink and mainlink after
+    // this lock is released. Never resurrect an old sink's SDP registers.
+    gDp.setDpuActive(true);
     gDp.dpuDual = dual;
     gDp.dpuWidth = w;
     gDp.dpuHeight = h;
     gDp.dpuIova = iova;
     gDp.dpuStride = stride;
+    if (!gDp.mainlinkReady) {
+        dpDpuStopLocked();
+        return false;
+    }
+    // Schedule a one-shot post-SEND_VIDEO DPCD 0x0202..0x0205 lock check in dpWorker (~500ms).
+    gDp.verifyPendingTicks = 2u;
     return true;
 }
 
@@ -2357,7 +2501,7 @@ bool dpDpuStartTestBarsLocked() {
         return false;
     }
     PadDpTiming mode = gDp.activeModeValid ? gDp.activeMode : PadDpTiming{};
-    if (!gDp.activeModeValid) pickBestModeForBudget(gDp.linkLanes, gDp.linkRateKhz, &mode);
+    if (!gDp.activeModeValid && !pickBestModeForBudget(gDp.linkLanes, gDp.linkRateKhz, &mode)) return false;
 
     const uint32_t w = mode.hActive;
     const uint32_t h = mode.vActive;
@@ -2420,18 +2564,15 @@ bool dpDpuStartTestBarsLocked() {
 }
 
 uint32_t chooseLinkRateForMode(const PadDpTiming &m, uint8_t lanes, uint32_t maxRateKhz) {
-    // Required link symbol rate per lane (with 8b/10b overhead = 10/8, 24bpp = 3 bytes/px):
-    // link_rate_khz * lanes * 0.96 >= pclk_khz * 3  =>  link_rate_khz >= pclk_khz * 3125 / (1000 * lanes)
-    const uint64_t need = (static_cast<uint64_t>(m.pixelClockKhz) * 3200ULL) / (1000ULL * lanes);
     const uint32_t rates[] = {162000u, 270000u, 540000u, 810000u};
     for (uint32_t r : rates) {
-        if (r <= maxRateKhz && r >= need) return r;
+        if (r <= maxRateKhz && m.pixelClockKhz <= linkBudget(lanes, r)) return r;
     }
-    return maxRateKhz;
+    return 0;
 }
 
 bool pickBestModeForBudget(uint8_t maxLanes, uint32_t maxRateKhz, PadDpTiming *out) {
-    const uint64_t maxPclk = (static_cast<uint64_t>(maxRateKhz) * maxLanes * 1000ULL) / 3150ULL;
+    const uint32_t maxPclk = linkBudget(maxLanes, maxRateKhz);
     // First prefer the EDID preferred mode if it fits the link budget
     for (unsigned i = 0; i < gDp.modeCount; ++i) {
         if (gDp.modes[i].preferred && gDp.modes[i].pixelClockKhz <= maxPclk) {
@@ -2454,9 +2595,37 @@ bool pickBestModeForBudget(uint8_t maxLanes, uint32_t maxRateKhz, PadDpTiming *o
         *out = gDp.modes[best];
         return true;
     }
-    // Safe 1080p60 fallback
-    *out = PadDpTiming{148500, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 1};
-    return true;
+    *out = {};
+    return false;
+}
+
+// Train enough bandwidth to offer all feasible EDID modes, even when
+// the preferred DTD is smaller than a CTA mode. Choose the default only
+// after training. Never accept a fallback that cannot carry any mode.
+bool trainForSink(uint8_t altLanes, bool reverse, PadDpTiming *mode) {
+    const uint8_t sinkLanes = gDp.dpcd[2] & 0x1fu;
+    const uint8_t maxLanes = sinkLanes < altLanes ? sinkLanes : altLanes;
+    const uint32_t maxRate = bwCodeToLinkRate(gDp.dpcd[1]);
+    if (linkRateToBwCode(maxRate) != gDp.dpcd[1] ||
+        (sinkLanes != 1 && sinkLanes != 2 && sinkLanes != 4)) return false;
+    for (uint8_t lanes = maxLanes; lanes; lanes >>= 1) {
+        uint32_t target = 0;
+        for (unsigned i = 0; i < gDp.modeCount; ++i) {
+            const uint32_t rate = chooseLinkRateForMode(gDp.modes[i], lanes, maxRate);
+            if (rate > target) target = rate;
+        }
+        if (!target) break;
+        const uint32_t rates[] = {target, 810000u, 540000u, 270000u, 162000u};
+        for (unsigned i = 0; i < 5; ++i) {
+            const uint32_t rate = rates[i];
+            if (rate > maxRate || (i && rate == target) ||
+                !pickBestModeForBudget(lanes, rate, mode)) continue;
+            if (!dpTrainAt(rate, lanes, reverse)) continue;
+            if (pickBestModeForBudget(gDp.linkLanes, gDp.linkRateKhz, mode)) return true;
+            gDp.setTrained(false);
+        }
+    }
+    return false;
 }
 
 bool ensureMapped() {
@@ -2472,12 +2641,17 @@ bool ensureMapped() {
     return true;
 }
 
-void dpAudioShutdownLocked();
-
 void dpTeardownLocked() {
-    dpAudioShutdownLocked();
+    if (gDp.modeSwitchActive || !dpQuietLocked()) {
+        gDp.setSinkChanged(true); // retry teardown before accepting another sink
+        return;
+    }
     gDp.dpuRestarting = false;
     dpDpuStopLocked();
+    if (dpHardwareBlocked()) {
+        gDp.setSinkChanged(true);
+        return;
+    }
     if (gDp.mapped) {
         // NEVER touch dpP0 without pixel0_clk or dpLink without link_clk (causes SM8650 NOC hang!)
         if (gDp.pixelClkOn) {
@@ -2496,12 +2670,22 @@ void dpTeardownLocked() {
     if (gDp.wcdLastOri != 0) {
         wcdSetDpAuxSwitch(0);
     }
-    __atomic_store_n(&gDp.trained, false, __ATOMIC_RELEASE);
+    invalidateEdid();
+    gDp.linkLanes = 0;
+    gDp.linkRateKhz = 0;
+    gDp.sinkCount = 0;
     gDp.dpcdOk = false;
-    gDp.mainlinkReady = false;
+    bzero(gDp.dpcd, sizeof(gDp.dpcd));
     gDp.tpgEnabled = false;
     __atomic_store_n(&gDp.phyAuxReady, false, __ATOMIC_RELEASE);
+    gDp.setSinkChanged(false);
+    gDp.altHpdIrq = 0;
+    gDp.verifyPendingTicks = 0u;
     if (__atomic_load_n(&gDp.phyComDpMode, __ATOMIC_ACQUIRE)) {
+        if (dpHardwareBlocked()) {
+            gDp.setSinkChanged(true);
+            return;
+        }
         __atomic_store_n(&gDp.phyComDpMode, false, __ATOMIC_RELEASE);
         if (&qcom_qmp_set_dp_mode) {
             qcom_qmp_set_dp_mode(false, false, false);
@@ -2510,7 +2694,21 @@ void dpTeardownLocked() {
     gDp.stage = 1;
 }
 
+// An HPD IRQ can be a downstream monitor replacement behind a dock.
+// Compare the entire accepted EDID, including CTA-only capability changes.
+bool sinkEdidChanged() {
+    uint8_t block[128];
+    if (!gDp.edidLen) return true;
+    for (unsigned i = 0; i < gDp.edidLen / 128u; ++i) {
+        if (!dpReadEdidBlock(i, block) || memcmp(block, gDp.edid + 128u * i, sizeof(block))) return true;
+    }
+    const unsigned next = gDp.edidLen / 128u;
+    return next < kMaxEdidBytes / 128u && next <= gDp.edid[126] && dpReadEdidBlock(next, block);
+}
+
 void dpBringUpLocked(bool enableTpg) {
+    if (gDp.sinkChanged || gDp.modeSwitchActive || !dpQuietLocked()) return; // Retire the previous sink first.
+    invalidateEdid();
     if (!ensureMapped()) { gDp.stage = -1; return; }
     gDp.stage = 2;
 
@@ -2564,45 +2762,18 @@ void dpBringUpLocked(bool enableTpg) {
     if (dpcdRead(0x0200u, &sc, 1u)) gDp.sinkCount = sc & 0x3fu;
     gDp.stage = 6;
 
-    // 5. Read Monitor EDID
-    readFullEdid();
+    // 5. Never train or stream a fabricated timing. The worker retries
+    // failed EDID reads or an exhausted training ladder with bounded backoff.
+    if (!readFullEdid()) { gDp.stage = -7; return; }
     gDp.stage = 7;
-
-    // 6. Pick mode & train link (with graceful rate/lane fallback!)
-    const uint8_t dpcdMaxLanes = gDp.dpcd[2] & 0x1fu;
-    uint8_t maxLanes = (dpcdMaxLanes && dpcdMaxLanes < altLanes) ? dpcdMaxLanes : altLanes;
-    if (maxLanes > 4) maxLanes = 4;
-    if (maxLanes == 3) maxLanes = 2;
-    if (maxLanes == 0) maxLanes = 2;
-    const uint32_t dpcdMaxRate = bwCodeToLinkRate(gDp.dpcd[1]);
-
     PadDpTiming mode{};
-    pickBestModeForBudget(maxLanes, dpcdMaxRate, &mode);
-    const uint32_t prefRate = chooseLinkRateForMode(mode, maxLanes, dpcdMaxRate);
-
-    // Try preferred rate, then fallback descending down to RBR
-    const uint32_t tryRates[] = {prefRate, dpcdMaxRate, 540000u, 270000u, 162000u};
-    bool ok = false;
-    for (unsigned i = 0; i < 5 && !ok; ++i) {
-        const uint32_t r = tryRates[i];
-        if (!r || r > dpcdMaxRate) continue;
-        bool dup = false;
-        for (unsigned j = 0; j < i; ++j) if (tryRates[j] == r) dup = true;
-        if (dup) continue;
-        ok = dpTrainAt(r, maxLanes, reverse);
-    }
-    if (!ok && maxLanes > 2) {
-        ok = dpTrainAt(270000u, 2u, reverse) || dpTrainAt(162000u, 2u, reverse);
-    }
-    if (!ok) {
-        gDp.stage = -8;
+    if (!trainForSink(altLanes, reverse, &mode)) { gDp.stage = -8; return; }
+    gDp.stage = 8;
+    if (!dpProgramStream(mode, enableTpg)) {
+        gDp.setTrained(false);
+        gDp.stage = -9;
         return;
     }
-    gDp.stage = 8;
-
-    // Re-pick mode if link rate fell back below initial budget
-    pickBestModeForBudget(gDp.linkLanes, gDp.linkRateKhz, &mode);
-    dpProgramStream(mode, enableTpg);
     gDp.stage = 10;
     IOLog("pad-dp: ready mon='%s' (%s:%04x) %ux%u@%uHz pclk=%ukHz link=%ux%uMHz tpg=%u\n",
           gDp.monName, gDp.mfgId, gDp.productId, mode.hActive, mode.vActive, mode.refreshHz,
@@ -2610,6 +2781,8 @@ void dpBringUpLocked(bool enableTpg) {
 }
 
 void dpRunStepLocked(int cmd) {
+    if (dpHardwareBlocked() || gDp.audioChanging || gDp.modeSwitchActive) return;
+    if (cmd != 24 && cmd != 32 && !dpQuietLocked()) { gDp.stage = -320; return; }
     const bool reverse  = (gDp.altOri == 1);
     const bool fourLane = (gDp.altMux == 2) || (gDp.altPin == 3) || (gDp.altPin == 5);
     const uint8_t altLanes = fourLane ? 4u : 2u;
@@ -2632,6 +2805,7 @@ void dpRunStepLocked(int cmd) {
     }
     if (cmd == 12) {
         gDp.stage = 120;
+        invalidateEdid();
         if (!ensureMapped()) { gDp.stage = -121; return; }
         if (!dispccEnableAuxClk()) { gDp.stage = -122; return; }
         if (!phyAuxInit(fourLane, reverse)) { gDp.stage = -123; return; }
@@ -2648,36 +2822,19 @@ void dpRunStepLocked(int cmd) {
     }
     if (cmd == 13) {
         gDp.stage = 130;
-        if (!gDp.phyAuxReady) { gDp.stage = -131; return; }
+        if (!gDp.phyAuxReady) { invalidateEdid(); gDp.stage = -131; return; }
         const bool ok = readFullEdid();
         gDp.stage = ok ? 131 : -132;
         return;
     }
     if (cmd == 14) {
         gDp.stage = 140;
+        gDp.setTrained(false);
+        gDp.setActiveModeValid(false);
+        gDp.mainlinkReady = false;
         if (!gDp.dpcdOk) { gDp.stage = -141; return; }
-        const uint8_t dpcdMaxLanes = gDp.dpcd[2] & 0x1fu;
-        uint8_t maxLanes = (dpcdMaxLanes && dpcdMaxLanes < altLanes) ? dpcdMaxLanes : altLanes;
-        if (maxLanes > 4) maxLanes = 4;
-        if (maxLanes == 3) maxLanes = 2;
-        if (maxLanes == 0) maxLanes = 2;
-        const uint32_t dpcdMaxRate = bwCodeToLinkRate(gDp.dpcd[1]);
         PadDpTiming mode{};
-        pickBestModeForBudget(maxLanes, dpcdMaxRate, &mode);
-        const uint32_t prefRate = chooseLinkRateForMode(mode, maxLanes, dpcdMaxRate);
-        const uint32_t tryRates[] = {prefRate, dpcdMaxRate, 540000u, 270000u, 162000u};
-        bool ok = false;
-        for (unsigned i = 0; i < 5 && !ok; ++i) {
-            const uint32_t r = tryRates[i];
-            if (!r || r > dpcdMaxRate) continue;
-            bool dup = false;
-            for (unsigned j = 0; j < i; ++j) if (tryRates[j] == r) dup = true;
-            if (dup) continue;
-            ok = dpTrainAt(r, maxLanes, reverse);
-        }
-        if (!ok && maxLanes > 2) {
-            ok = dpTrainAt(270000u, 2u, reverse) || dpTrainAt(162000u, 2u, reverse);
-        }
+        const bool ok = trainForSink(altLanes, reverse, &mode);
         gDp.stage = ok ? 141 : -142;
         return;
     }
@@ -2685,9 +2842,9 @@ void dpRunStepLocked(int cmd) {
         gDp.stage = 150;
         if (!gDp.trained) { gDp.stage = -151; return; }
         PadDpTiming mode{};
-        pickBestModeForBudget(gDp.linkLanes, gDp.linkRateKhz, &mode);
-        dpProgramStream(mode, true);
-        gDp.stage = gDp.mainlinkReady ? 151 : -152;
+        const bool ok = pickBestModeForBudget(gDp.linkLanes, gDp.linkRateKhz, &mode) &&
+                        dpProgramStream(mode, true);
+        gDp.stage = ok && gDp.mainlinkReady ? 151 : -152;
         return;
     }
     if (cmd == 19) {
@@ -2734,16 +2891,27 @@ void dpRunStepLocked(int cmd) {
             const PadDpTiming savedMode = gDp.activeMode;
             const uint32_t savedIova = gDp.dpuIova;
             const uint32_t savedStride = gDp.dpuStride;
+            if (!gDp.activeModeValid || !streamAllowed(savedMode) ||
+                savedMode.pixelClockKhz > linkBudget(prevLanes, 540000u)) {
+                gDp.stage = -311;
+                return;
+            }
+            // A diagnostic retrain must not silently shrink the list already
+            // published to WindowServer, even if the current mode still fits.
+            for (unsigned i = 0; i < gDp.modeCount; ++i) {
+                if (streamAllowed(gDp.modes[i]) && gDp.modes[i].pixelClockKhz > linkBudget(prevLanes, 540000u)) {
+                    gDp.stage = -311;
+                    return;
+                }
+            }
             if (wasDpu) dpDpuStopLocked();
             bool ok = dpTrainAt(540000u, prevLanes, reverse);
             if (!ok) dpTrainAt(prevRate, prevLanes, reverse);
-            if (gDp.trained) {
-                if (wasDpu) {
-                    dpDpuStartLocked(savedMode, savedIova, savedStride, savedIova == 0u);
-                } else {
-                    dpProgramStream(savedMode, gDp.tpgEnabled);
-                }
-            }
+            const bool restored = gDp.trained && (wasDpu
+                ? dpDpuStartLocked(savedMode, savedIova, savedStride, savedIova == 0u)
+                : dpProgramStream(savedMode, gDp.tpgEnabled));
+            if (!restored) gDp.setTrained(false);
+            ok = ok && restored;
             gDp.stage = ok ? 311 : -311;
         }
         return;
@@ -2754,7 +2922,6 @@ void dpRunStepLocked(int cmd) {
     }
     if (cmd == 33) {
         gDp.audioForce = false;
-        dpAudioShutdownLocked();
         return;
     }
 }
@@ -2796,7 +2963,8 @@ void dpPackSdpHeader(uint8_t hb0, uint8_t hb1, uint8_t hb2, uint8_t hb3, uint32_
 }
 
 bool dpAudioPrepareLocked(uint32_t channels) {
-    if (!gDp.mapped || !gDp.linkClkOn || !gDp.dpLink.va || !gDp.trained || !gDp.mainlinkReady)
+    if (gDp.modeSwitchActive || gDp.audioChanging || dpHardwareBlocked()) return false;
+    if (!gDp.mapped || !gDp.linkClkOn || !gDp.dpLink.va || !opd2404_dp_is_ready() || !gDp.mainlinkReady)
         return false;
     if (channels < 1u || channels > 8u) channels = 2u;
     const uintptr_t lnk = gDp.dpLink.va;
@@ -2854,14 +3022,15 @@ bool dpAudioPrepareLocked(uint32_t channels) {
     return true;
 }
 
-void dpAudioShutdownLocked() {
-    if (!gDp.audioEnabled) return;
-    if (gDp.mapped && gDp.linkClkOn && gDp.dpLink.va) {
-        wr32(gDp.dpLink.va, kDpAudioCfg, rd32(gDp.dpLink.va, kDpAudioCfg) & ~1u);
-        barrier();
-    }
+bool dpAudioShutdownLocked() {
+    if (!gDp.audioEnabled) return true;
+    if (!gDp.mapped || !gDp.linkClkOn || !gDp.dpLink.va) return false;
+    wr32(gDp.dpLink.va, kDpAudioCfg, rd32(gDp.dpLink.va, kDpAudioCfg) & ~1u);
+    barrier();
+    if (rd32(gDp.dpLink.va, kDpAudioCfg) & 1u) return false;
     gDp.audioEnabled = false;
     ++gDp.audioShutdowns;
+    return true;
 }
 
 void dpWorker(void *, wait_result_t) {
@@ -2940,8 +3109,16 @@ void dpWorker(void *, wait_result_t) {
         bool isPowered = false;
         bool manualOff = false;
         bool extAttached = false;
+        bool replacement = false;
 
         IOLockLock(gDp.lock);
+        // Keep the newest route, sticky IRQ and command pending through PM.
+        // Never consume an IRQ or probe AUX before the clocks are restored.
+        if (dpHardwareBlocked() || gDp.audioChanging || gDp.modeSwitchActive) {
+            IOLockUnlock(gDp.lock);
+            IOSleep(250);
+            continue;
+        }
         if (gDp.dirty) {
             needAction = true;
             gDp.dirty = false;
@@ -2949,8 +3126,25 @@ void dpWorker(void *, wait_result_t) {
         cmd = gDp.ctrlCmd;
         altCount = gDp.altCount;
         hpdHigh = (gDp.altSvid == 0xff01u && (gDp.altMux == 2u || gDp.altMux == 3u) && gDp.altHpd != 0);
+        if (gDp.altHpdIrq) {
+            const bool changed = hpdHigh && !gDp.sinkChanged && gDp.trained &&
+                                 gDp.phyAuxReady && sinkEdidChanged();
+            if (dpHardwareBlocked()) {
+                gDp.dirty = true;
+                IOLockUnlock(gDp.lock);
+                IOSleep(250);
+                continue;
+            }
+            gDp.altHpdIrq = 0;
+            if (changed) {
+                gDp.setSinkChanged(true);
+                invalidateEdid();
+            }
+            if (!gDp.trained) autoRetries = 0;
+        }
+        replacement = gDp.sinkChanged;
         isTrained = gDp.trained;
-        isPowered = gDp.trained || gDp.phyAuxReady || gDp.phyComDpMode || gDp.wcdLastOri != 0;
+        isPowered = gDp.trained || gDp.phyAuxReady || gDp.phyComDpMode || gDp.audioEnabled || gDp.wcdLastOri != 0;
         manualOff = gDp.manualDisabled;
         extAttached = gDp.extAttached;
         IOLockUnlock(gDp.lock);
@@ -2970,6 +3164,23 @@ void dpWorker(void *, wait_result_t) {
             }
             lastAltCount = altCount;
             lastHpdHigh = hpdHigh;
+        }
+
+        if (replacement || (!hpdHigh && isPowered)) {
+            // Never take the framebuffer work-loop gate under the DP lock.
+            IOLockLock(gDp.lock);
+            PadDpHotplugCb cb = gDp.hotplugCb;
+            void *ctx = gDp.hotplugCtx;
+            IOLockUnlock(gDp.lock);
+            if (cb) cb(false, ctx);
+            IOLockLock(gDp.lock);
+            dpTeardownLocked();
+            if (gDp.ctrlCmd) gDp.dirty = true;
+            IOLockUnlock(gDp.lock);
+            autoRetries = 0;
+            autoWaitTicks = hpdHigh ? 2u : 0u;
+            IOSleep(250);
+            continue;
         }
 
         if (cmd == 21) {
@@ -2999,7 +3210,7 @@ void dpWorker(void *, wait_result_t) {
             if (cb) cb(false, cbCtx);
 
             IOLockLock(gDp.lock);
-            if (gDp.trained || gDp.phyAuxReady || gDp.phyComDpMode || gDp.wcdLastOri != 0) {
+            if (gDp.trained || gDp.phyAuxReady || gDp.phyComDpMode || gDp.audioEnabled || gDp.wcdLastOri != 0) {
                 dpTeardownLocked();
             }
             IOLockUnlock(gDp.lock);
@@ -3014,8 +3225,8 @@ void dpWorker(void *, wait_result_t) {
             IOLockLock(gDp.lock);
             gDp.ctrlCmd = 0;
             gDp.manualDisabled = false;
-            if (!gDp.trained) dpBringUpLocked(false);
-            ok = gDp.trained;
+            if (!opd2404_dp_is_ready()) dpBringUpLocked(false);
+            ok = opd2404_dp_is_ready();
             cb = gDp.hotplugCb;
             cbCtx = gDp.hotplugCtx;
             IOLockUnlock(gDp.lock);
@@ -3028,39 +3239,53 @@ void dpWorker(void *, wait_result_t) {
 
         if (cmd != 0 && needAction) {
             IOLockLock(gDp.lock);
+            const bool reprobe = cmd == 12 || cmd == 13 || cmd == 14 || cmd == 16;
+            const bool needsQuiet = !reprobe && (cmd == 1 || cmd == 2 || cmd == 31 || (cmd >= 10 && cmd <= 19));
+            const bool current = !dpHardwareBlocked() && !gDp.audioChanging && !gDp.modeSwitchActive &&
+                                 altCount == gDp.altCount && cmd == gDp.ctrlCmd;
+            if (!current || (needsQuiet && !dpQuietLocked()) || cmd != gDp.ctrlCmd) {
+                gDp.dirty = true;
+                IOLockUnlock(gDp.lock);
+                IOSleep(250);
+                continue;
+            }
+            // Manual reprobe or teardown invalidates the published snapshot too.
+            PadDpHotplugCb cb = gDp.hotplugCb;
+            void *ctx = gDp.hotplugCtx;
+            if (reprobe && gDp.trained) {
+                IOLockUnlock(gDp.lock);
+                if (cb) cb(false, ctx);
+                IOLockLock(gDp.lock);
+                if (dpHardwareBlocked() || gDp.audioChanging || gDp.modeSwitchActive ||
+                    altCount != gDp.altCount || cmd != gDp.ctrlCmd || !dpQuietLocked() ||
+                    cmd != gDp.ctrlCmd) {
+                    gDp.dirty = true;
+                    IOLockUnlock(gDp.lock);
+                    IOSleep(250);
+                    continue;
+                }
+            } else if (reprobe && !dpQuietLocked()) {
+                gDp.dirty = true;
+                IOLockUnlock(gDp.lock);
+                IOSleep(250);
+                continue;
+            }
             if ((cmd >= 10 && cmd <= 19) || cmd == 24 || cmd == 31) {
                 gDp.ctrlCmd = 0;
                 dpRunStepLocked(cmd);
             } else if (cmd == 1) {
                 gDp.ctrlCmd = 0;
-                if (!gDp.trained) dpBringUpLocked(true);
-                else dpProgramStream(gDp.activeMode, true);
+                if (!opd2404_dp_is_ready()) dpBringUpLocked(true);
+                else if (!dpProgramStream(gDp.activeMode, true)) gDp.setTrained(false);
             } else if (cmd == 2) {
                 gDp.ctrlCmd = 0;
-                if (gDp.trained) dpProgramStream(gDp.activeMode, false);
+                if (opd2404_dp_is_ready() && !dpProgramStream(gDp.activeMode, false)) gDp.setTrained(false);
             } else {
                 gDp.ctrlCmd = 0;
             }
+            const bool lost = !reprobe && isTrained && !gDp.trained;
             IOLockUnlock(gDp.lock);
-            IOSleep(250);
-            continue;
-        }
-
-        // Automatic hotplug UNPLUG: stop PadExternalDisplay first, then tear down DP/PHY/WCD
-        if (!hpdHigh && isPowered) {
-            PadDpHotplugCb cb = nullptr;
-            void *cbCtx = nullptr;
-            IOLockLock(gDp.lock);
-            cb = gDp.hotplugCb;
-            cbCtx = gDp.hotplugCtx;
-            IOLockUnlock(gDp.lock);
-
-            if (cb) cb(false, cbCtx);
-
-            IOLockLock(gDp.lock);
-            dpTeardownLocked();
-            IOLockUnlock(gDp.lock);
-            autoRetries = 0;
+            if (lost && cb) cb(false, ctx);
             IOSleep(250);
             continue;
         }
@@ -3074,20 +3299,55 @@ void dpWorker(void *, wait_result_t) {
                 void *cbCtx = nullptr;
                 bool ok = false;
                 IOLockLock(gDp.lock);
-                dpBringUpLocked(false);
+                if (altCount == gDp.altCount && !dpHardwareBlocked() &&
+                    !gDp.audioChanging && !gDp.modeSwitchActive)
+                    dpBringUpLocked(false);
                 ok = gDp.trained;
                 cb = gDp.hotplugCb;
                 cbCtx = gDp.hotplugCtx;
                 IOLockUnlock(gDp.lock);
 
+                if (ok && cb) {
+                    cb(true, cbCtx);
+                    IOLockLock(gDp.lock);
+                    ok = gDp.trained && gDp.dpuActive;
+                    if (!ok && gDp.trained && !gDp.sinkChanged) {
+                        gDp.setTrained(false);
+                    }
+                    IOLockUnlock(gDp.lock);
+                }
                 if (ok) {
                     autoRetries = 0;
-                    if (cb) cb(true, cbCtx);
                 } else {
                     ++autoRetries;
                     autoWaitTicks = 8; // 2s backoff between retries
                 }
             }
+        }
+
+        // Bounded post-SEND_VIDEO sink lock verification (~500ms after DPU start).
+        if (hpdHigh && isTrained && !manualOff) {
+            IOLockLock(gDp.lock);
+            if (!dpHardwareBlocked() && !gDp.audioChanging && !gDp.modeSwitchActive &&
+                !gDp.sinkChanged &&
+                gDp.mapped && gDp.auxClkOn && gDp.phyAuxReady &&
+                gDp.trained && gDp.dpuActive && gDp.mainlinkReady &&
+                gDp.verifyPendingTicks > 0u) {
+                if (--gDp.verifyPendingTicks == 0u) {
+                    uint8_t st[4] = {};
+                    if (dpcdRead(0x0202u, st, 4u)) {
+                        if (pad_dp_sink_link_locked(st, gDp.linkLanes)) {
+                            ++gDp.verifyOk;
+                        } else if (gDp.verifyRetrains < 2u) {
+                            ++gDp.verifyRetrains;
+                            IOLog("pad-dp: post-video sink unlocked (lanes=%u st=%02x:%02x:%02x:%02x), retrain %u/2\n",
+                                  gDp.linkLanes, st[0], st[1], st[2], st[3], gDp.verifyRetrains);
+                            gDp.setSinkChanged(true);
+                        }
+                    }
+                }
+            }
+            IOLockUnlock(gDp.lock);
         }
 
         IOSleep(250);
@@ -3139,9 +3399,13 @@ void opd2404_dp_altmode_notify(uint16_t svid, uint8_t portIdx, uint8_t orientati
     const uint8_t newPin = dpByte & 0x3fu;
     const uint8_t newHpd = (dpByte >> 6) & 1u;
     const uint8_t newIrq = (dpByte >> 7) & 1u;
-    const bool changed = (svid != gDp.altSvid) || (orientation != gDp.altOri) ||
-                         (muxCtrl != gDp.altMux) || (newPin != gDp.altPin) ||
-                         (newHpd != gDp.altHpd) || (newIrq != 0);
+    const bool routeChanged = svid != gDp.altSvid || portIdx != gDp.altPort ||
+                              orientation != gDp.altOri || muxCtrl != gDp.altMux || newPin != gDp.altPin;
+    const bool changed = routeChanged || newHpd != gDp.altHpd || newIrq;
+    if ((routeChanged || !newHpd) && (gDp.trained || gDp.edidLen || gDp.phyAuxReady)) {
+        gDp.setSinkChanged(true);
+        invalidateEdid();
+    }
     gDp.altSvid = svid;
     gDp.altPort = portIdx;
     gDp.altOri = orientation;
@@ -3170,7 +3434,7 @@ int opd2404_dp_get_control(void) {
 }
 
 bool opd2404_dp_is_ready(void) {
-    return gDp.trained && gDp.activeModeValid;
+    return (__atomic_load_n(&gDp.readySnap, __ATOMIC_ACQUIRE) & 1u) != 0u;
 }
 
 unsigned opd2404_dp_get_edid(uint8_t *out, unsigned maxBytes) {
@@ -3203,11 +3467,7 @@ bool opd2404_dp_get_active_mode(PadDpTiming *out) {
 bool opd2404_dp_set_mode(const PadDpTiming *mode, bool enableTpg) {
     if (!mode || !gDp.lock) return false;
     IOLockLock(gDp.lock);
-    bool ok = gDp.trained;
-    if (ok) {
-        dpProgramStream(*mode, enableTpg);
-        ok = gDp.pixelClkOn;
-    }
+    const bool ok = dpProgramStream(*mode, enableTpg) && gDp.pixelClkOn;
     IOLockUnlock(gDp.lock);
     return ok;
 }
@@ -3240,7 +3500,14 @@ bool opd2404_dp_dpu_start(const PadDpTiming *mode, uint32_t iova, uint32_t strid
     if (!mode || !gDp.lock) return false;
     IOLockLock(gDp.lock);
     const bool ok = dpDpuStartLocked(*mode, iova, stride, iova == 0u);
-    if (ok) gDp.dpuRestarting = false;
+    if (ok) {
+        gDp.dpuRestarting = false;
+    } else if (!gDp.dpuActive && !gDp.audioChanging) {
+        if (gDp.audioEnabled || dpHardwareBlocked()) gDp.setSinkChanged(true);
+        gDp.setTrained(false);
+        gDp.setActiveModeValid(false);
+        gDp.mainlinkReady = false;
+    }
     IOLockUnlock(gDp.lock);
     return ok;
 }
@@ -3276,7 +3543,7 @@ void opd2404_dp_dpu_stop(void) {
 }
 
 bool opd2404_dp_is_active(void) {
-    return gDp.trained && gDp.dpuActive;
+    return (__atomic_load_n(&gDp.readySnap, __ATOMIC_ACQUIRE) & 2u) != 0u;
 }
 
 // Read-only snapshot. Never stall a governor tick on a hotplug or modeset.
@@ -3309,27 +3576,79 @@ bool opd2404_dp_dpu_flush_pending(void) {
 }
 
 uint32_t opd2404_dp_max_pclk_khz(void) {
-    if (gDp.dpcdOk) {
-        const uint8_t dpcdMaxLanes = gDp.dpcd[2] & 0x1fu;
-        const bool fourLane = (gDp.altMux == 2) || (gDp.altPin == 3) || (gDp.altPin == 5);
-        const uint8_t altLanes = fourLane ? 4u : 2u;
-        uint8_t maxLanes = (dpcdMaxLanes && dpcdMaxLanes < altLanes) ? dpcdMaxLanes : altLanes;
-        if (maxLanes > 4) maxLanes = 4;
-        if (maxLanes == 3) maxLanes = 2;
-        if (maxLanes == 0) maxLanes = 2;
-        const uint32_t maxRate = bwCodeToLinkRate(gDp.dpcd[1]);
-        return static_cast<uint32_t>((static_cast<uint64_t>(maxRate) * maxLanes * 1000ULL) / 3150ULL);
+    if (!gDp.lock) return 0;
+    IOLockLock(gDp.lock);
+    const uint32_t cap = gDp.trained && !gDp.sinkChanged ? linkBudget(gDp.linkLanes, gDp.linkRateKhz) : 0;
+    IOLockUnlock(gDp.lock);
+    return cap;
+}
+
+bool opd2404_dp_quiesce_audio(void) {
+    if (!gDp.lock) return false;
+    IOLockLock(gDp.lock);
+    const bool ok = dpQuietLocked();
+    IOLockUnlock(gDp.lock);
+    return ok;
+}
+
+bool opd2404_dp_begin_modeset(uint32_t *outGen) {
+    if (!gDp.lock) return false;
+    IOLockLock(gDp.lock);
+    if (gDp.modeSwitchActive || gDp.audioChanging || dpHardwareBlocked()) {
+        IOLockUnlock(gDp.lock);
+        return false;
     }
-    if (gDp.trained && gDp.linkRateKhz && gDp.linkLanes) {
-        return static_cast<uint32_t>((static_cast<uint64_t>(gDp.linkRateKhz) * gDp.linkLanes * 1000ULL) / 3150ULL);
+    const uint32_t generation = gDp.altCount;
+    bool held = false;
+    if (gDp.audioEnabled) {
+        if (!&opd2404_audio_dp_quiesce) {
+            IOLockUnlock(gDp.lock);
+            return false;
+        }
+        gDp.audioChanging = true;
+        // Hold kQuietDp across the entire stop -> start -> rollback modeset window
+        // while still dropping gDp.lock for the audio worker's STOP ACK.
+        IOLockUnlock(gDp.lock);
+        const bool quietOk = opd2404_audio_dp_quiesce(true);
+        if (!quietOk) (void)opd2404_audio_dp_quiesce(false);
+        else held = true;
+        IOLockLock(gDp.lock);
+        gDp.audioChanging = false;
+        if (!quietOk || gDp.audioEnabled || generation != gDp.altCount || dpHardwareBlocked()) {
+            IOLockUnlock(gDp.lock);
+            if (held) (void)opd2404_audio_dp_quiesce(false);
+            return false;
+        }
     }
-    return 0u;
+    gDp.modeSwitchActive = true;
+    gDp.modeSwitchAudioHeld = held;
+    gDp.modeSwitchGen = generation;
+    if (outGen) *outGen = generation;
+    IOLockUnlock(gDp.lock);
+    return true;
+}
+
+void opd2404_dp_end_modeset(uint32_t gen) {
+    if (!gDp.lock) return;
+    IOLockLock(gDp.lock);
+    if (!gDp.modeSwitchActive || gDp.modeSwitchGen != gen) {
+        IOLockUnlock(gDp.lock);
+        return;
+    }
+    const bool held = gDp.modeSwitchAudioHeld;
+    gDp.modeSwitchActive = false;
+    gDp.modeSwitchAudioHeld = false;
+    IOLockUnlock(gDp.lock);
+    if (held && &opd2404_audio_dp_quiesce) {
+        (void)opd2404_audio_dp_quiesce(false);
+    }
 }
 
 bool opd2404_dp_audio_is_available(void) {
     if (!gDp.lock) return false;
     IOLockLock(gDp.lock);
-    const bool ok = gDp.trained && gDp.mainlinkReady && gDp.linkClkOn &&
+    const bool ok = !gDp.modeSwitchActive && !gDp.audioChanging &&
+                    opd2404_dp_is_ready() && gDp.mainlinkReady && gDp.linkClkOn &&
                     (gDp.audioEdidSupported || gDp.audioForce);
     IOLockUnlock(gDp.lock);
     return ok;
@@ -3338,7 +3657,7 @@ bool opd2404_dp_audio_is_available(void) {
 bool opd2404_dp_audio_edid_supported(void) {
     if (!gDp.lock) return false;
     IOLockLock(gDp.lock);
-    const bool ok = gDp.trained && gDp.audioEdidSupported;
+    const bool ok = opd2404_dp_is_ready() && gDp.audioEdidSupported;
     IOLockUnlock(gDp.lock);
     return ok;
 }
@@ -3346,29 +3665,34 @@ bool opd2404_dp_audio_edid_supported(void) {
 bool opd2404_dp_audio_prepare(uint32_t channels) {
     if (!gDp.lock) return false;
     IOLockLock(gDp.lock);
-    const bool ok = dpAudioPrepareLocked(channels);
+    const bool ok = (gDp.audioEdidSupported || gDp.audioForce) && dpAudioPrepareLocked(channels);
     IOLockUnlock(gDp.lock);
     return ok;
 }
 
-void opd2404_dp_audio_shutdown(void) {
-    if (!gDp.lock) return;
+bool opd2404_dp_audio_shutdown(void) {
+    if (!gDp.lock) return true; // no DPTX was prepared
     IOLockLock(gDp.lock);
-    dpAudioShutdownLocked();
+    const bool ok = dpAudioShutdownLocked();
     IOLockUnlock(gDp.lock);
+    return ok;
 }
 
 void opd2404_dp_audio_set_force(bool force) {
     if (!gDp.lock) return;
     IOLockLock(gDp.lock);
     gDp.audioForce = force;
-    if (!force && !gDp.audioEdidSupported) dpAudioShutdownLocked();
+    // refreshDpAvailability stops the graph before touching AUDIO_CFG.
     IOLockUnlock(gDp.lock);
 }
 
 unsigned opd2404_dp_report(char *out, size_t capacity) {
     if (!out || capacity < 64) return 0;
     if (gDp.lock) IOLockLock(gDp.lock);
+    if (dpHardwareBlocked()) {
+        if (gDp.lock) IOLockUnlock(gDp.lock);
+        return 0;
+    }
     const uint32_t intfFc = (gDp.dpuActive && gDp.mdss.va) ? rd32(gDp.mdss.va, kDpuIntf0 + 0x0acu) : 0u;
     const uint32_t intfLc = (gDp.dpuActive && gDp.mdss.va) ? rd32(gDp.mdss.va, kDpuIntf0 + 0x0b0u) : 0u;
     const uint32_t intfUr = (gDp.dpuActive && gDp.mdss.va) ? rd32(gDp.mdss.va, kDpuIntf0 + 0x268u) : 0u;
@@ -3431,7 +3755,7 @@ unsigned opd2404_dp_report(char *out, size_t capacity) {
         "  dpcd: ok=%u rev=%#x max_bw=%#x max_ln=%#x sc=%u | train: ok=%u cr=%u eq=%u %ux%uMHz v=%u p=%u st=%02x:%02x:%02x ready=%u(%#x) tpg=%u mvid=%#x nvid=%#x pm=%u/%u\n"
         "  regs: ml=%#x st=%#x cfg=%#x tu=%#x vb=%#x vb2=%#x fl=%#x lvl=%#x misc=%#x tot=%#x act=%#x is=%#x/%#x/%#x/%#x p0=(te=%#x ic=%#x sc=%#x) ctl1=(fl=%#x st=%#x e4=%#x/%#x m3=%#x/%#x) crc=(%#x/%#x misr=%#x/%#x/%#x)\n"
         "  dpu: on=%u dual=%u %ux%u iova=%#x str=%u flips=%u fc=%u lc=%#x ur=%u vsync=%u isel=%#x i0=(%#x/%#x/%#x)\n"
-        "  diag(%u): pwr=%#x d200=%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x d100=%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x scrc=%02x%02x/%02x%02x/%02x%02x(c=%#x)\n"
+        "  diag(%u): pwr=%#x d200=%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x d100=%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x scrc=%02x%02x/%02x%02x/%02x%02x(c=%#x) warm_rst=%u vfy=(%u/%u)\n"
         "  ext: conn=%u mode=%ux%u@%uHz(tid=%u) val=%u/%u(r=%u) flips=%u ret=%u vsync=%u hp=%u\n"
         "  audio: edid=%u(basic=%u sads=%u ch=%u lpcm48=%u) force=%u en=%u prep=%u shut=%u cfg=%#x st=%#x acr=%#x sdp=%#x\n"
         "  edid: len=%u mfg=%s prod=%#x name='%s' cm=%ux%u modes=%u active=%ux%u@%uHz(%ukHz)\n",
@@ -3459,6 +3783,7 @@ unsigned opd2404_dp_report(char *out, size_t capacity) {
         gDp.diag100[0], gDp.diag100[1], gDp.diag100[2], gDp.diag100[3], gDp.diag100[4],
         gDp.diag100[5], gDp.diag100[6], gDp.diag100[7], gDp.diag100[8],
         gDp.diagCrc[1], gDp.diagCrc[0], gDp.diagCrc[3], gDp.diagCrc[2], gDp.diagCrc[5], gDp.diagCrc[4], gDp.diagCrc[6],
+        gDp.warmSinkResets, gDp.verifyOk, gDp.verifyRetrains,
         es[0], es[1], es[2], es[3], es[4], es[5], es[6], es[7], es[8], es[9], es[10], es[11],
         gDp.audioEdidSupported ? 1u : 0u, gDp.audioBasic ? 1u : 0u, gDp.audioSadCount, gDp.audioMaxCh,
         gDp.audioLpcm48k ? 1u : 0u, gDp.audioForce ? 1u : 0u, gDp.audioEnabled ? 1u : 0u,
@@ -3485,13 +3810,41 @@ bool opd2404_dp_set_sink_power(bool on) {
     if (!gDp.lock) return false;
     IOLockLock(gDp.lock);
     bool ok = false;
-    if (gDp.trained && gDp.auxClkOn && gDp.dpAhb.va) {
+    if (!dpHardwareBlocked() && !gDp.audioChanging && !gDp.modeSwitchActive &&
+        gDp.trained && gDp.auxClkOn && gDp.dpAhb.va) {
         // DPCD 0x0600 SET_POWER: 0x01 = D0 (normal), 0x02 = D3 (sink power down / standby)
         ok = dpcdWriteByte(0x0600u, on ? 0x01u : 0x02u);
         if (ok) gDp.diagPwr = on ? 0x01u : 0x02u;
     }
     IOLockUnlock(gDp.lock);
     return ok;
+}
+
+void opd2404_dp_system_shutdown(void) {
+    if (!gDp.lock) return;
+    IOLockLock(gDp.lock);
+    // Block dpWorker from starting new link bringup while the system is restarting/halting.
+    gDp.manualDisabled = true;
+    gDp.verifyPendingTicks = 0u;
+    if (!dpHardwareBlocked() && gDp.mapped) {
+        if (gDp.dpuActive) dpDpuStopLocked();
+        if (gDp.auxClkOn && gDp.dpAhb.va) {
+            // Put external sink cleanly into D3 standby before SoC warm reset.
+            if (dpcdWriteByte(0x0600u, 0x02u)) gDp.diagPwr = 0x02u;
+        }
+        if (gDp.pixelClkOn && gDp.dpP0.va) {
+            wr32(gDp.dpP0.va, kDpP0TpgMainCtrl, 0u);
+            wr32(gDp.dpP0.va, kDpP0BistEnable, 0u);
+            wr32(gDp.dpP0.va, kDpP0TimingEngEn, 0u);
+        }
+        if (gDp.linkClkOn && gDp.dpLink.va) {
+            dpCtrlMainlinkDisable();
+        }
+        gDp.setTrained(false);
+        gDp.mainlinkReady = false;
+        gDp.setActiveModeValid(false);
+    }
+    IOLockUnlock(gDp.lock);
 }
 
 bool opd2404_wcd_pump_owned(void) {
@@ -3542,7 +3895,7 @@ bool opd2404_wcd_usbss_set_audio(bool enable, bool reverse) {
     IOLockLock(gDp.lock);
     bool ok = false;
     // Never disturb an active DP AltMode SBU AUX connection
-    if (!gDp.pumpOwned && !gDp.altHpd && !gDp.wcdLastOri) {
+    if (!dpHardwareBlocked() && !gDp.pumpOwned && !gDp.altHpd && !gDp.wcdLastOri) {
         ok = wcdSetAudioAccessorySwitch(enable, reverse);
         if (ok) gDp.audioOwned = enable;
     }

@@ -86,6 +86,8 @@ struct Hardware {
   uint32_t head[4] = {}, cqTail[4] = {};
   bool coreReset = false, linked = true, inited = true, hung = false, broken = false, quietEnd = false;
   bool attention = false, linkResets = false, wbEn = true;     // wbEn: volatile fWriteBoosterEn (flag 0x0e), cleared only by a real chip reset
+  bool silentMarker = false;
+  unsigned silentReplies = 0;
   std::atomic<bool> masked { true }, stop { false }, forgets { false };   // forgets: the chip has lost writes on its own
   unsigned pins = 0, cores = 0;
   std::mt19937 rng { 1 };
@@ -172,7 +174,9 @@ struct Hardware {
     memcpy (cqe, &back, 8);
     head[q] = (head[q] + 1) & 31; cqTail[q] = (cqTail[q] + 1) & 31;
     r[SQD + q * 0x100 + 0x84] = cqTail[q] * 32;
-    if (!quietEnd) { r[SQD + q * 0x100 + 0xc0] |= 1; r[HC + 0x20] |= 1u << 20; }
+    // Complete the marker query in its CQ but omit just this interrupt.
+    if (silentMarker && u[0] == 0x16 && u[12] == 5 && u[13] == 0x0e) ++silentReplies;
+    else if (!quietEnd) { r[SQD + q * 0x100 + 0xc0] |= 1; r[HC + 0x20] |= 1u << 20; }
   }
   void loop () {
     while (!stop) {
@@ -353,6 +357,13 @@ int main (int argc, char **argv)
   for (unsigned s = 0; s < 32; ++s) hostSlotGeometry (s, list + 32 * s, s, mem + 2048 * s, reinterpret_cast<uint64_t> (mem) + 2048 * s, mem + 65536 + 4096 * s, reinterpret_cast<uint64_t> (mem) + 65536 + 4096 * s);
   gHost.virt = list; gHost.phys = 0x5000;
   hostSlotsInit (32, gHost.lock);
+  // A bad slot count must not extend the CQ lookup beyond the fixed arrays.
+  const unsigned configured = gSlotCount;
+  CHECK (configured == kSlots);
+  CHECK (padMcqSlotFromUcdPhys (gSlotGeom[kSlots-1].ucdPhys, 255) == int (kSlots-1));
+  gSlotCount = kSlots + 1;
+  CHECK (padMcqSlotFromUcdPhys (gSlotGeom[0].ucdPhys, 0) == -1);
+  gSlotCount = configured;
   gHost.ready = true; gIrqMode = true; gHw.masked = false;
   gPadIce.ready = true; gPadIce.iceBase = 0x1d88000; gPadIce.lock = IOLockAlloc (); gPadIce.numKeyslots = 64;
   for (unsigned s : { 0U, 3U }) { gPadIce.slots[s].valid = true; gPadIce.slots[s].keyRaw[0] = uint8_t (s + 1); }
@@ -378,6 +389,17 @@ int main (int argc, char **argv)
     padUfsObserveResponse (0x2aU, okRsp, false);
     CHECK (gPadUnsaved.mark () == markBefore + 1);
     gPadUnsaved.flushed (gPadUnsaved.mark ());
+  }
+  if (argc > 3 && !strcmp (argv[3], "silent-marker")) {
+    { std::lock_guard<std::mutex> l (gHw.m); gHw.silentMarker = true; }
+    gPadUnsaved.wrote ();
+    CHECK (opd2404_ufs_reset_trigger (2) == 0);
+    { std::lock_guard<std::mutex> l (gHw.m); CHECK (gHw.silentReplies == 1 && gHw.wbEn); }
+    CHECK (!gPadUnsaved.lost && gPadUnsaved.any ());
+    CHECK (testSync () == 0 && !gPadUnsaved.any ());
+    printf ("silent marker response consumed\nok\n");
+    fflush (stdout);
+    _exit (0);
   }
   std::vector<std::thread> workers;
   for (unsigned i = 0; i < 10; ++i) workers.emplace_back (worker, i);

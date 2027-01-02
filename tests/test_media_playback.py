@@ -353,9 +353,9 @@ class PlaybackTests(unittest.TestCase):
         latch = src[src.index("void latchOutput("):src.index("// Expands 480 stereo")]
         # Substitute the DSP write, then exercise the actual submission accounting,
         # watchdog, completion filter and all three output pumps.
-        speaker = src[src.index("    gAudio.sentPeriods ="):src.index("void updateAdspActive(")]
-        dp = src[src.index("void pumpDpOutput()"):src.index("void startDpOutput()")]
-        hph = src[src.index("void pumpHphOutput()"):src.index("void setHphCodecPower(")]
+        speaker = src[src.index("    gAudio.sentPeriods ="):src.index("// Track STOP by subgraph")]
+        dp = src[src.index("void pumpDpOutput()"):src.index("bool stopDpOutput()")]
+        hph = src[src.index("void pumpHphOutput()"):src.index("bool setHphCodecPower(")]
         self.run_cpp(r"""
             #include <cassert>
             #include <cstdint>
@@ -369,7 +369,7 @@ class PlaybackTests(unittest.TestCase):
                 int32_t *outQ28 = nullptr;
                 unsigned resyncs=0, sentPeriods=0, dpInFlight=0, hphInFlight=0;
                 uint64_t dpNext=0, hphNext=0;
-                bool dpRunning=true, hphRunning=true;
+                bool dpRunning=true, hphRunning=true, dpFault=false;
         """ + state + r"""
             } gAudio;
             uint64_t now=1000;
