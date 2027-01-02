@@ -135,23 +135,39 @@ void monitor(IOService *display)
             (pwrDown ? 1u : 0u) | (upDown ? 2u : 0u) | ((vdOk && downDown) ? 4u : 0u),
             __ATOMIC_RELAXED);
 
+        // Track system-sleep state: during DarkWake <-> Maintenance Sleep loops,
+        // IOPMrootDomain does NOT deliver WillPowerOn/HasPoweredOn, so sysSleepActive
+        // stays true until requestUserActive() promotes DarkWake -> FullWake.
+        // Never call opd2404_display_sleep_request(false) while sysSleepActive is true
+        // (clients have not restored yet); instead promote via requestUserActive() only.
+        const bool sysSleepActive = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
+
         // The press that ended a system sleep is used up; the next one counts once the key was up.
         if (__atomic_exchange_n(&gSwallow, 0u, __ATOMIC_ACQ_REL)) {
             pwrArmed = false;
             prevPwr = -1;
-            // macOS wakes dark and turns the screen on only when somebody asks, which took 10 s here. The cover asks in PadSensors.cpp.
-            if (opd2404_gop_asleep && opd2404_gop_asleep() && opd2404_display_sleep_request) {
-                IOSleep(150);
-                opd2404_display_sleep_request(false);
-                __atomic_add_fetch(&wakes, 1, __ATOMIC_RELAXED);
+            if (sysSleepActive) {
+                if (auto *root = IOService::getPMRootDomain()) {
+                    root->requestUserActive(display, "OPD2404 Power Button");
+                    __atomic_add_fetch(&wakes, 1, __ATOMIC_RELAXED);
+                }
+            } else if (opd2404_gop_asleep && opd2404_gop_asleep() && opd2404_display_sleep_request) {
+                IOSleep(20);
+                if (!opd2404_system_sleep_in_progress || !opd2404_system_sleep_in_progress()) {
+                    if (opd2404_gop_asleep()) {
+                        opd2404_display_sleep_request(false);
+                        __atomic_add_fetch(&wakes, 1, __ATOMIC_RELAXED);
+                    }
+                }
             }
         }
 
-        // Power key handling (wake + HID System Wake)
+        // Power key handling (wake + HID System Wake).
         if (prevPwr == pwrDown) {
             if (!pwrDown) {
                 pwrArmed = true;
-                if (hidPwrDown && opd2404_wake_key_send && opd2404_wake_key_send(false) == kIOReturnSuccess) {
+                if (!sysSleepActive && hidPwrDown && opd2404_wake_key_send &&
+                    opd2404_wake_key_send(false) == kIOReturnSuccess) {
                     hidPwrDown = false;
                     __atomic_add_fetch(&hidUps, 1u, __ATOMIC_RELAXED);
                 }
@@ -159,7 +175,17 @@ void monitor(IOService *display)
                 pwrArmed = false;
                 __atomic_add_fetch(&presses, 1, __ATOMIC_RELAXED);
                 const bool asleep = opd2404_gop_asleep && opd2404_gop_asleep();
-                if (asleep) {
+                if (sysSleepActive) {
+                    // During DarkWake (sysSleepActive=1, display asleep), promote
+                    // DarkWake -> FullWake via IOPMrootDomain without touching display
+                    // before HasPoweredOn restores clients.
+                    if (asleep) {
+                        if (auto *root = IOService::getPMRootDomain()) {
+                            root->requestUserActive(display, "PowerButton");
+                            __atomic_add_fetch(&wakes, 1, __ATOMIC_RELAXED);
+                        }
+                    }
+                } else if (asleep) {
                     if (!hidPwrDown && opd2404_wake_key_send && opd2404_wake_key_send(true) == kIOReturnSuccess) {
                         hidPwrDown = true;
                         __atomic_add_fetch(&hidDowns, 1u, __ATOMIC_RELAXED);
@@ -332,14 +358,68 @@ extern "C" int opd2404_power_button_irq_arm(void)
     return -4;
 }
 // Capture a short press even when RT_STS has gone low before the boot CPU resumes.
+// Checks BOTH the SPMI arbiter PIC status AND PMIC PON INT_LATCHED_STS (0x18 bit 7)
+// without clearing, for capture-before-clear wake arbitration.
+extern "C" bool opd2404_power_button_irq_latched(void)
+{
+    constexpr uint32_t bit = 1u << 7;
+    if (gChannel && gRaised) {
+        const unsigned pon = static_cast<unsigned>(__atomic_load_n(&ponApid, __ATOMIC_ACQUIRE));
+        if (pon / 32 < gApidWords && (gRaised[pon / 32] & (1u << (pon % 32))) &&
+            (gChannel[kIrqStatus] & bit)) {
+            return true;
+        }
+    }
+    if (__atomic_load_n(&gRawReady, __ATOMIC_ACQUIRE) && gRawObs) {
+        const int pon = __atomic_load_n(&ponApid, __ATOMIC_ACQUIRE);
+        if (pon >= 0) {
+            uint8_t lat = 0;
+            if (!br_read8(gRawObs, &gRawArb, static_cast<unsigned>(pon), 0x18, &lat) && (lat & bit)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+extern "C" void opd2404_power_button_pon_diag(uint8_t *rtOut, uint8_t *latOut,
+                                              uint32_t *arbOut, uint32_t *chStsOut)
+{
+    uint8_t rt = 0, lat = 0;
+    uint32_t arb = 0, ch = 0;
+    const int pon = __atomic_load_n(&ponApid, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&gRawReady, __ATOMIC_ACQUIRE) && gRawObs && pon >= 0) {
+        (void)br_read8(gRawObs, &gRawArb, static_cast<unsigned>(pon), 0x10, &rt);
+        (void)br_read8(gRawObs, &gRawArb, static_cast<unsigned>(pon), 0x18, &lat);
+    }
+    if (gChannel && gRaised && pon >= 0) {
+        const unsigned up = static_cast<unsigned>(pon);
+        if (up / 32 < gApidWords) {
+            arb = (gRaised[up / 32] >> (up % 32)) & 1u;
+            ch = gChannel[kIrqStatus];
+        }
+    }
+    if (rtOut) *rtOut = rt;
+    if (latOut) *latOut = lat;
+    if (arbOut) *arbOut = arb;
+    if (chStsOut) *chStsOut = ch;
+}
+
+// Capture and acknowledge PON bit 7 across both SPMI arbiter and PMIC PON latch.
 // Only acknowledge PON bit 7. Volume and other peripherals share the line.
 extern "C" bool opd2404_power_button_irq_clear(void)
 {
     if (!gChannel) return false;
-    const unsigned pon = static_cast<unsigned>(ponApid);
+    const unsigned pon = static_cast<unsigned>(__atomic_load_n(&ponApid, __ATOMIC_ACQUIRE));
     constexpr uint32_t bit = 1u << 7;
-    if (pon / 32 >= gApidWords || !(gRaised[pon / 32] & (1u << (pon % 32))) ||
-        !(gChannel[kIrqStatus] & bit)) return false;
+    const bool arbHit = (pon / 32 < gApidWords) && (gRaised[pon / 32] & (1u << (pon % 32))) &&
+                        (gChannel[kIrqStatus] & bit);
+    bool ponHit = false;
+    if (__atomic_load_n(&gRawReady, __ATOMIC_ACQUIRE) && gRawObs) {
+        uint8_t lat = 0;
+        if (!br_read8(gRawObs, &gRawArb, pon, 0x18, &lat) && (lat & bit)) ponHit = true;
+    }
+    if (!arbHit && !ponHit) return false;
     gChannel[kIrqClear] = bit;
     (void)br_write8(gChannel, 0, 0x14, bit);
     __asm__ volatile("dsb sy" ::: "memory");

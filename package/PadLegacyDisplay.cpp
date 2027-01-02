@@ -421,6 +421,14 @@ extern "C" void opd2404_external_dp_sleep_request(bool sleep)
 
 extern "C" void opd2404_display_sleep_request(bool sleep)
 {
+    auto *earlyDisplay = activeLegacyDisplay;
+    if (!sleep) {
+        // Assert UserIsActive BEFORE calling gopPowerFn so IOPMrootDomain promotes
+        // DarkWake -> FullWake immediately instead of stalling display power transitions.
+        if (auto *root = IOService::getPMRootDomain()) {
+            root->requestUserActive(earlyDisplay ? static_cast<IOService *>(earlyDisplay) : IOService::getPlatform(), "Opd2404Wake");
+        }
+    }
     IOLock *lock = ensureSleepReqLock();
     if (lock) IOLockLock(lock);
     auto *display = activeLegacyDisplay;
@@ -433,15 +441,10 @@ extern "C" void opd2404_display_sleep_request(bool sleep)
         (void)opd2404_dp_set_sink_power(!sleep);
     }
     if (lock) IOLockUnlock(lock);
-    if (!sleep) {
-        if (!alreadyMatches && opd2404_wake_key_send) {
-            (void)opd2404_wake_key_send(true);
-            IOSleep(20);
-            (void)opd2404_wake_key_send(false);
-        }
-        if (auto *root = IOService::getPMRootDomain()) {
-            root->requestUserActive(display ? static_cast<IOService *>(display) : IOService::getPlatform(), "Opd2404Wake");
-        }
+    if (!sleep && !alreadyMatches && opd2404_wake_key_send) {
+        (void)opd2404_wake_key_send(true);
+        IOSleep(20);
+        (void)opd2404_wake_key_send(false);
     }
 }
 

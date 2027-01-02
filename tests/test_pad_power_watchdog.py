@@ -94,6 +94,8 @@ static bool opd2404_sleep_usbin_online_raw(int *out) {
 }
 static bool opd2404_gop_asleep() { return true; }
 static bool opd2404_gpu_sleep_ready() { return true; }
+static bool usbBusy;
+static bool opd2404_usb_sleep_ready() { return !usbBusy; }
 static bool opd2404_ufs_sleep_park() { ++parks; return mayPark; }
 static bool opd2404_ufs_sleep_unpark() { ++unparks; return !failUnpark; }
 static bool opd2404_ufs_sleep_ready() { return true; }
@@ -147,6 +149,12 @@ int main() {
     gDeepSleepMode = 1; gWifiSuspendStatus = -1;
     assert(!opd2404_deep_sleep_ready() && !parks);
     gWifiSuspendStatus = 0;
+    opd2404_sleep_ready = 1;
+    assert(!opd2404_deep_sleep_ready() && !parks); // a veto must also block the legacy path
+    gClientsReady = true;
+    usbBusy = true;
+    assert(!opd2404_deep_sleep_ready() && !parks);
+    usbBusy = false;
     assert(!opd2404_deep_sleep_ready() && parks == 1 && !votes);
     mayPark = true;
     assert(!opd2404_deep_sleep_ready() && votes == 1 && clears == 1 && unparks == 1);

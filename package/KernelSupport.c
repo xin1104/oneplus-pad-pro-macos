@@ -18,7 +18,9 @@
 extern char PE_builtin_boot_args[];
 char PE_builtin_boot_args[] =
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 "
-    "validation_disables=0x31c40 timebase-user=1";
+    "validation_disables=0x31c40 timebase-user=1 "
+    "opd2404-s2idle=4 opd2404-s2idle-ms=0 opd2404-s2idle-c4-mask=0xfe "
+    "opd2404-s2idle-rescue-s=3600 opd2404-wifi-wow=0 platform-sleep=1";
 #if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
 #include <IOKit/IOPlatformExpert.h>
 #include <kern/kalloc.h>
@@ -98,6 +100,7 @@ extern int opd2404_audio_dsp_set(const char *) __attribute__((weak_import));
 extern unsigned opd2404_cpufreq_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_cpu_idle_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_sleep_report(char *, size_t) __attribute__((weak_import));
+extern unsigned opd2404_s2idle_diag_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_sleep_trigger_timed(int) __attribute__((weak_import));
 extern void armcpu_sleep_set_wake_after(uint32_t) __attribute__((weak_import));
 extern uint32_t armcpu_sleep_get_wake_after(void) __attribute__((weak_import));
@@ -143,6 +146,10 @@ extern unsigned opd2404_wifi_power_report(char *, size_t) __attribute__((weak_im
 extern unsigned opd2404_wifi_sysctl_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_wifi_ps_get(void) __attribute__((weak_import));
 extern int opd2404_wifi_ps_set(int) __attribute__((weak_import));
+extern int opd2404_wifi_wow_mode_get(void) __attribute__((weak_import));
+extern int opd2404_wifi_wow_mode_set(int) __attribute__((weak_import));
+extern int opd2404_wifi_wow_selftest_trigger(int) __attribute__((weak_import));
+extern unsigned opd2404_wifi_wow_probe_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_wifi_get_power_explicit(void) __attribute__((weak_import));
 extern int opd2404_wifi_set_power_explicit(int) __attribute__((weak_import));
 extern int opd2404_wifi_get_ps(void) __attribute__((weak_import));
@@ -181,6 +188,61 @@ extern volatile int32_t opd2404_aks_id_err __attribute__((weak_import));
 extern volatile uint32_t opd2404_aks_id_stage __attribute__((weak_import));
 
 #include "PadCoverProtocol.h"
+
+static int
+pad_sysctl_heap_report(struct sysctl_req *req, size_t capacity,
+                       unsigned (*fn)(char *, size_t), const char *fallback)
+{
+    char *text = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+    if (!text) {
+        return ENOMEM;
+    }
+    if (!fn || !fn(text, capacity)) {
+        strlcpy(text, fallback ? fallback : "pending\n", capacity);
+    }
+    text[capacity - 1] = '\0';
+    int error = SYSCTL_OUT(req, text, strlen(text) + 1);
+    kfree_data(text, capacity);
+    return error;
+}
+
+static int
+pad_sysctl_heap_report_size(struct sysctl_req *req, size_t capacity,
+                            size_t (*fn)(char *, size_t), const char *fallback)
+{
+    char *text = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+    if (!text) {
+        return ENOMEM;
+    }
+    if (!fn || !fn(text, capacity)) {
+        strlcpy(text, fallback ? fallback : "pending\n", capacity);
+    }
+    text[capacity - 1] = '\0';
+    int error = SYSCTL_OUT(req, text, strlen(text) + 1);
+    kfree_data(text, capacity);
+    return error;
+}
+
+static int
+pad_sysctl_heap_report_enodev(struct sysctl_req *req, size_t capacity,
+                              unsigned (*fn)(char *, size_t))
+{
+    if (!fn) {
+        return ENODEV;
+    }
+    char *buf = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+    if (!buf) {
+        return ENOMEM;
+    }
+    unsigned len = fn(buf, capacity);
+    if (len >= capacity) {
+        len = (unsigned)(capacity - 1);
+    }
+    buf[len] = '\0';
+    int error = SYSCTL_OUT(req, buf, (size_t)len + 1);
+    kfree_data(buf, capacity);
+    return error;
+}
 
 static int
 pad_cover_wireless SYSCTL_HANDLER_ARGS
@@ -305,6 +367,32 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_wifi_ps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
     NULL, 0, pad_wifi_ps, "I", "OPD2404 power saving of the Wi-Fi radio: 0 off, 1 on, 2 given up after lost links (root)");
 
 static int
+pad_wifi_wow SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_wifi_wow_mode_get || !opd2404_wifi_wow_mode_set) return ENODEV;
+    int mode = opd2404_wifi_wow_mode_get();
+    int error = sysctl_handle_int(oidp, &mode, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    return opd2404_wifi_wow_mode_set(mode);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_wifi_wow, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_wifi_wow, "I", "OPD2404 Wi-Fi sleep mode: 0=power-down, 1=keep-link D0, 2=keep-link D3hot (root)");
+
+static int
+pad_wifi_wow_selftest SYSCTL_HANDLER_ARGS
+{
+    int mode = 0;
+    int error = sysctl_handle_int(oidp, &mode, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (!opd2404_wifi_wow_selftest_trigger) return ENODEV;
+    return opd2404_wifi_wow_selftest_trigger(mode);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_wifi_wow_selftest, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_wifi_wow_selftest, "I", "Trigger live 1s Wi-Fi Keep-Link self-test (1=D0, 2=D3hot, root)");
+
+static int
 pad_wifi_power_explicit SYSCTL_HANDLER_ARGS
 {
     int value = opd2404_wifi_get_power_explicit ? opd2404_wifi_get_power_explicit() : 0;
@@ -366,11 +454,7 @@ SYSCTL_PROC(_machdep, OID_AUTO, opd2404_wifi_operation, CTLTYPE_INT | CTLFLAG_RD
 static int
 pad_bluetooth_status SYSCTL_HANDLER_ARGS
 {
-    char text[1024];
-    if (!opd2404_bluetooth_report || !opd2404_bluetooth_report(text, sizeof(text))) {
-        strlcpy(text, "pending\n", sizeof(text));
-    }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    return pad_sysctl_heap_report(req, 1024, opd2404_bluetooth_report, "pending\n");
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_bluetooth_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_bluetooth_status, "A", "OPD2404 WCN7850 Bluetooth HCI and VSC shim status");
@@ -378,22 +462,26 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_bluetooth_status, CTLTYPE_STRING | CTLFLAG_RD
 static int
 pad_input_status SYSCTL_HANDLER_ARGS
 {
-    char text[1536];
+    enum { capacity = 1536 };
+    char *text = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+    if (!text) return ENOMEM;
     size_t used = 0;
-    text[0] = '\0';
-    if (opd2404_touch_report && used + 1 < sizeof(text)) {
-        used += opd2404_touch_report(text + used, sizeof(text) - used, false);
+    if (opd2404_touch_report && used + 1 < capacity) {
+        used += opd2404_touch_report(text + used, capacity - used, false);
     }
-    if (opd2404_pogo_report && used + 1 < sizeof(text)) {
-        used += opd2404_pogo_report(text + used, sizeof(text) - used);
+    if (opd2404_pogo_report && used + 1 < capacity) {
+        used += opd2404_pogo_report(text + used, capacity - used);
     }
-    if (opd2404_display_power_report && used + 1 < sizeof(text)) {
-        used += opd2404_display_power_report(text + used, sizeof(text) - used);
+    if (opd2404_display_power_report && used + 1 < capacity) {
+        used += opd2404_display_power_report(text + used, capacity - used);
     }
     if (!used) {
-        strlcpy(text, "pending\n", sizeof(text));
+        strlcpy(text, "pending\n", capacity);
     }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    text[capacity - 1] = '\0';
+    int error = SYSCTL_OUT(req, text, strlen(text) + 1);
+    kfree_data(text, capacity);
+    return error;
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_input_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_input_status, "A", "OPD2404 touch, pogo cover, and display power status");
@@ -401,19 +489,23 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_input_status, CTLTYPE_STRING | CTLFLAG_RD | C
 static int
 pad_audio_status SYSCTL_HANDLER_ARGS
 {
-    char text[2048];
+    enum { capacity = 2048 };
+    char *text = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+    if (!text) return ENOMEM;
     size_t used = 0;
-    text[0] = '\0';
-    if (opd2404_audio_report && used + 1 < sizeof(text)) {
-        used += opd2404_audio_report(text + used, sizeof(text) - used);
+    if (opd2404_audio_report && used + 1 < capacity) {
+        used += opd2404_audio_report(text + used, capacity - used);
     }
-    if (opd2404_audio_driver_report && used + 1 < sizeof(text)) {
-        used += opd2404_audio_driver_report(text + used, sizeof(text) - used);
+    if (opd2404_audio_driver_report && used + 1 < capacity) {
+        used += opd2404_audio_driver_report(text + used, capacity - used);
     }
     if (!used) {
-        strlcpy(text, "pending\n", sizeof(text));
+        strlcpy(text, "pending\n", capacity);
     }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    text[capacity - 1] = '\0';
+    int error = SYSCTL_OUT(req, text, strlen(text) + 1);
+    kfree_data(text, capacity);
+    return error;
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_audio_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_audio_status, "A", "OPD2404 LPASS audio framework readiness");
@@ -456,11 +548,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_audio_dsp, CTLTYPE_STRING | CTLFLAG_RW | CTLF
 static int
 pad_camera_status SYSCTL_HANDLER_ARGS
 {
-    char text[1024];
-    if (!opd2404_camera_report || !opd2404_camera_report(text, sizeof(text))) {
-        strlcpy(text, "pending\n", sizeof(text));
-    }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    return pad_sysctl_heap_report_size(req, 1024, opd2404_camera_report, "pending\n");
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_camera_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_camera_status, "A", "OPD2404 SM8650 camera subsystem status");
@@ -537,11 +625,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_pencil_status, CTLTYPE_STRING | CTLFLAG_RD | 
 static int
 pad_sensors_status SYSCTL_HANDLER_ARGS
 {
-    char text[2048];
-    if (!opd2404_sensors_report || !opd2404_sensors_report(text, sizeof(text))) {
-        strlcpy(text, "pending\n", sizeof(text));
-    }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    return pad_sysctl_heap_report(req, 2048, opd2404_sensors_report, "pending\n");
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_sensors_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_sensors_status, "A", "OPD2404 ADSP SSC/SEE sensors and Hall lid status");
@@ -757,11 +841,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_camera_frame, CTLTYPE_OPAQUE | CTLFLAG_RD | C
 static int
 pad_usb_status SYSCTL_HANDLER_ARGS
 {
-    char text[1536];
-    if (!opd2404_usb_report || !opd2404_usb_report(text, sizeof(text))) {
-        strlcpy(text, "pending\n", sizeof(text));
-    }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    return pad_sysctl_heap_report(req, 1536, opd2404_usb_report, "pending\n");
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_usb_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_usb_status, "A", "OPD2404 SM8650 DWC3 dual-role USB status");
@@ -807,11 +887,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_usb_otg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 static int
 pad_dp_status SYSCTL_HANDLER_ARGS
 {
-    char text[2048];
-    if (!opd2404_dp_report || !opd2404_dp_report(text, sizeof(text))) {
-        strlcpy(text, "pending\n", sizeof(text));
-    }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    return pad_sysctl_heap_report(req, 2048, opd2404_dp_report, "pending\n");
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_dp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_dp_status, "A", "OPD2404 DisplayPort AltMode controller status");
@@ -838,11 +914,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_dp_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 static int
 pad_charger_status SYSCTL_HANDLER_ARGS
 {
-    char text[1536];
-    if (!opd2404_pmic_report || !opd2404_pmic_report(text, sizeof(text))) {
-        strlcpy(text, "pending\n", sizeof(text));
-    }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    return pad_sysctl_heap_report(req, 1536, opd2404_pmic_report, "pending\n");
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_charger_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_charger_status, "A", "OPD2404 PM8550B PMIC GLINK charger and fast-charge status");
@@ -869,11 +941,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_fastchg_enable, CTLTYPE_INT | CTLFLAG_RW | CT
 static int
 pad_thermal_status SYSCTL_HANDLER_ARGS
 {
-    char text[1024];
-    if (!opd2404_thermal_report || !opd2404_thermal_report(text, sizeof(text))) {
-        strlcpy(text, "pending\n", sizeof(text));
-    }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    return pad_sysctl_heap_report(req, 1024, opd2404_thermal_report, "pending\n");
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_thermal_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_thermal_status, "A", "OPD2404 SM8650 TSENS thermal sensors and mTPL pressure level");
@@ -1048,13 +1116,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_coherent, CTLTYPE_INT | CTLFLAG_RW | CTLF
 static int
 pad_ufs_stats SYSCTL_HANDLER_ARGS
 {
-    if (!opd2404_ufs_report) return ENODEV;
-    char buf[1280];
-    buf[0] = '\0';
-    unsigned len = opd2404_ufs_report(buf, sizeof(buf));
-    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-    buf[len] = '\0';
-    return SYSCTL_OUT(req, buf, len + 1);
+    return pad_sysctl_heap_report_enodev(req, 1280, opd2404_ufs_report);
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_ufs_stats, "A", "OPD2404 UFS link, slots, coherence and I/O statistics");
@@ -1090,13 +1152,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_wb, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG
 static int
 pad_ufs_mcq SYSCTL_HANDLER_ARGS
 {
-    if (!opd2404_ufs_mcq_report) return ENODEV;
-    char buf[1024];
-    buf[0] = '\0';
-    unsigned len = opd2404_ufs_mcq_report(buf, sizeof(buf));
-    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-    buf[len] = '\0';
-    return SYSCTL_OUT(req, buf, len + 1);
+    return pad_sysctl_heap_report_enodev(req, 1024, opd2404_ufs_mcq_report);
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_mcq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_ufs_mcq, "A", "OPD2404 UFS 4.0 Multi-Circular Queue status");
@@ -1104,13 +1160,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_mcq, CTLTYPE_STRING | CTLFLAG_RD | CTLFLA
 static int
 pad_ufs_ice SYSCTL_HANDLER_ARGS
 {
-    if (!opd2404_ufs_ice_report) return ENODEV;
-    char buf[1024];
-    buf[0] = '\0';
-    unsigned len = opd2404_ufs_ice_report(buf, sizeof(buf));
-    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-    buf[len] = '\0';
-    return SYSCTL_OUT(req, buf, len + 1);
+    return pad_sysctl_heap_report_enodev(req, 1024, opd2404_ufs_ice_report);
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_ice, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_ufs_ice, "A", "OPD2404 SM8650 UFS Inline Crypto Engine status");
@@ -1133,13 +1183,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_mcq_enable, CTLTYPE_INT | CTLFLAG_RW | CT
 static int
 pad_ufs_reset SYSCTL_HANDLER_ARGS
 {
-    if (!opd2404_ufs_reset_report) return ENODEV;
-    char buf[1280];
-    buf[0] = '\0';
-    unsigned len = opd2404_ufs_reset_report(buf, sizeof(buf));
-    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-    buf[len] = '\0';
-    return SYSCTL_OUT(req, buf, len + 1);
+    return pad_sysctl_heap_report_enodev(req, 1280, opd2404_ufs_reset_report);
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_reset, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_ufs_reset, "A", "OPD2404 UFS controller reset: state, last reset and the saved link settings");
@@ -1175,7 +1219,9 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_ufs_ice_test, CTLTYPE_INT | CTLFLAG_RW | CTLF
 static int
 pad_hw_probe SYSCTL_HANDLER_ARGS
 {
-    char buf[2048];
+    enum { capacity = 2048 };
+    char *buf = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+    if (!buf) return ENOMEM;
     const int32_t psci_ver = (int32_t)pad_psci_smc2(0x84000000ull, 0);
     int32_t psci_cpu_susp = -1, psci_set_mode = -1, psci_sys_susp = -1;
     if (psci_ver >= 0x10000) {
@@ -1192,13 +1238,13 @@ pad_hw_probe SYSCTL_HANDLER_ARGS
         const volatile uint32_t *p = (const volatile uint32_t *)rpmh_sram_va;
         for (unsigned i = 0; i < 8; ++i) sram[i] = p[i];
     }
-    int n = snprintf(buf, sizeof(buf),
+    int n = snprintf(buf, capacity,
         "psci: ver=0x%x cpu_suspend=0x%x set_mode=0x%x sys_suspend=0x%x\n"
         "rpmh_sram@c3f0000: %08x %08x %08x %08x %08x %08x %08x %08x\n",
         (unsigned)psci_ver, (unsigned)psci_cpu_susp, (unsigned)psci_set_mode, (unsigned)psci_sys_susp,
         sram[0], sram[1], sram[2], sram[3], sram[4], sram[5], sram[6], sram[7]);
-    if (&opd2404_cpu_id_regs && n > 0 && (size_t)n < sizeof(buf)) {
-        for (unsigned c = 0; c < 8 && (size_t)n < sizeof(buf); ++c) {
+    if (&opd2404_cpu_id_regs && n > 0 && (size_t)n < capacity) {
+        for (unsigned c = 0; c < 8 && (size_t)n < capacity; ++c) {
             const uint64_t *r = opd2404_cpu_id_regs[c];
             if (!r[0]) continue;
             const unsigned pmuver = (unsigned)((r[8] >> 8) & 0xfu);
@@ -1207,7 +1253,7 @@ pad_hw_probe SYSCTL_HANDLER_ARGS
             const unsigned apa = (unsigned)((r[3] >> 4) & 0xfu);
             const unsigned apa3 = (unsigned)((r[4] >> 12) & 0xfu);
             const unsigned specres = (unsigned)((r[3] >> 40) & 0xfu);
-            const int w = snprintf(buf + n, sizeof(buf) - (size_t)n,
+            const int w = snprintf(buf + n, capacity - (size_t)n,
                 "cpu%u: midr=%08llx isar1=%016llx isar2=%016llx dfr0=%016llx pmuv=%u pmcr=%08llx(N=%u) pac=%u/%u/%u specres=%u tcr=%016llx sctlr=%016llx\n",
                 c, (unsigned long long)r[0], (unsigned long long)r[3], (unsigned long long)r[4],
                 (unsigned long long)r[8], pmuver, (unsigned long long)r[9], pmcr_n,
@@ -1216,8 +1262,11 @@ pad_hw_probe SYSCTL_HANDLER_ARGS
         }
     }
     if (n < 0) n = 0;
-    if ((size_t)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
-    return SYSCTL_OUT(req, buf, (size_t)n + 1);
+    if ((size_t)n >= capacity) n = (int)capacity - 1;
+    buf[n] = '\0';
+    int error = SYSCTL_OUT(req, buf, (size_t)n + 1);
+    kfree_data(buf, capacity);
+    return error;
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_hw_probe, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_hw_probe, "A", "OPD2404 Stage 0 read-only PSCI, RPMh stats SRAM, and per-CPU ARMv9.2/PMUv3 probe");
@@ -1249,11 +1298,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
 static int
 pad_backlight_status SYSCTL_HANDLER_ARGS
 {
-    char text[1024];
-    if (!opd2404_backlight_report || !opd2404_backlight_report(text, sizeof(text))) {
-        strlcpy(text, "pending\n", sizeof(text));
-    }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    return pad_sysctl_heap_report(req, 1024, opd2404_backlight_report, "pending\n");
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_backlight_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_backlight_status, "A", "OPD2404 dual-KTZ8866 backlight hardware status");
@@ -1261,11 +1306,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_backlight_status, CTLTYPE_STRING | CTLFLAG_RD
 static int
 pad_cpufreq_status SYSCTL_HANDLER_ARGS
 {
-    char text[2048];
-    if (!opd2404_cpufreq_report || !opd2404_cpufreq_report(text, sizeof(text))) {
-        strlcpy(text, "pending\n", sizeof(text));
-    }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    return pad_sysctl_heap_report(req, 2048, opd2404_cpufreq_report, "pending\n");
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_cpufreq_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_cpufreq_status, "A", "OPD2404 SM8650 4-domain EPSS CPU and L3 DVFS status");
@@ -1273,11 +1314,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_cpufreq_status, CTLTYPE_STRING | CTLFLAG_RD |
 static int
 pad_cpu_idle_status SYSCTL_HANDLER_ARGS
 {
-    char text[2048];
-    if (!opd2404_cpu_idle_report || !opd2404_cpu_idle_report(text, sizeof(text))) {
-        strlcpy(text, "pending\n", sizeof(text));
-    }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    return pad_sysctl_heap_report(req, 2048, opd2404_cpu_idle_report, "pending\n");
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_cpu_idle, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_cpu_idle_status, "A", "OPD2404 SM8650 CPU hardware deep idle (PSCI C4 / broadcast timer) status");
@@ -1285,14 +1322,18 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_cpu_idle, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
 static int
 pad_sleep_status SYSCTL_HANDLER_ARGS
 {
-    char text[1024];
-    if (!opd2404_sleep_report || !opd2404_sleep_report(text, sizeof(text))) {
-        strlcpy(text, "pending\n", sizeof(text));
-    }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    return pad_sysctl_heap_report(req, 2048, opd2404_sleep_report, "pending\n");
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_sleep_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_sleep_status, "A", "OPD2404 IOPMrootDomain platform sleep status and wake counters");
+
+static int
+pad_s2idle_diag SYSCTL_HANDLER_ARGS
+{
+    return pad_sysctl_heap_report(req, 4096, opd2404_s2idle_diag_report, "empty\n");
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_s2idle_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_s2idle_diag, "A", "OPD2404 S2idle bounded in-memory broadcast/GIC diagnostic ring");
 
 static int
 pad_sleep_wake_after SYSCTL_HANDLER_ARGS
@@ -1341,28 +1382,42 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_iris33_status, CTLTYPE_STRING | CTLFLAG_RD | 
 static int
 pad_wifi_status SYSCTL_HANDLER_ARGS
 {
-    char text[4096];
+    enum { capacity = 4096 };
+    char *text = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+    if (!text) return ENOMEM;
     unsigned used = 0;
-    text[0] = '\0';
     if (opd2404_wifi_power_report) {
-        used += opd2404_wifi_power_report(text, sizeof(text));
+        used += opd2404_wifi_power_report(text, capacity);
     }
     if (!opd2404_wifi_sysctl_report) {
         if (!used) {
-            strlcpy(text, "disabled\n", sizeof(text));
+            strlcpy(text, "disabled\n", capacity);
         }
     } else {
-        unsigned added = opd2404_wifi_sysctl_report(text + used, sizeof(text) - used);
+        unsigned added = used < capacity
+            ? opd2404_wifi_sysctl_report(text + used, capacity - used)
+            : 0u;
         if (!added && !used) {
-            strlcpy(text, "pending\n", sizeof(text));
-        } else if (!added && used < sizeof(text)) {
-            strlcat(text, "OPD2404 ath12k: pending\n", sizeof(text));
+            strlcpy(text, "pending\n", capacity);
+        } else if (!added && used < capacity) {
+            strlcat(text, "OPD2404 ath12k: pending\n", capacity);
         }
     }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    text[capacity - 1] = '\0';
+    int error = SYSCTL_OUT(req, text, strlen(text) + 1);
+    kfree_data(text, capacity);
+    return error;
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_wifi_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_wifi_status, "A", "OPD2404 WCN7850 ath12k runtime, DP ring and recent log status");
+
+static int
+pad_wifi_wow_probe SYSCTL_HANDLER_ARGS
+{
+    return pad_sysctl_heap_report(req, 2048, opd2404_wifi_wow_probe_report, "pending\n");
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_wifi_wow_probe, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_wifi_wow_probe, "A", "OPD2404 WCN7850 WoW / Keep-Link Probe 1 capabilities and telemetry");
 
 /* Batch 1 + Batch 2 telemetry & live A/B switches */
 uint64_t opd2404_aks_stats[6];
@@ -1878,6 +1933,28 @@ opd2404_blackbox_record_summary(uint32_t reboot_reason, uint32_t panic_code,
     }
 }
 
+extern int opd2404_sleep_trace_read(char *, size_t) __attribute__((weak_import));
+static int
+pad_sleep_trace_status SYSCTL_HANDLER_ARGS
+{
+    if (req->newptr || proc_suser(current_proc()) != 0) return EPERM;
+    if (!opd2404_sleep_trace_read) return ENODEV;
+    enum { capacity = 3584 };
+    char *text = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+    if (!text) return ENOMEM;
+    int rc = opd2404_sleep_trace_read(text, capacity);
+    if (rc) {
+        kfree_data(text, capacity);
+        return rc;
+    }
+    text[capacity - 1] = '\0';
+    int error = SYSCTL_OUT(req, text, strlen(text) + 1);
+    kfree_data(text, capacity);
+    return error;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_sleep_trace, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_sleep_trace_status, "A", "OPD2404 persistent NVRAM sleep phase flight recorder (root only)");
+
 static int
 pad_crashlog_status SYSCTL_HANDLER_ARGS
 {
@@ -1921,11 +1998,13 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_crashlog_status, CTLTYPE_STRING | CTLFLAG_RD 
 static int
 pad_dpu_detach_status SYSCTL_HANDLER_ARGS
 {
-    char text[1024];
+    enum { capacity = 1024 };
+    char *text = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+    if (!text) return ENOMEM;
     uint32_t s[52];
     for (unsigned i = 0; i < 52; ++i)
         s[i] = __atomic_load_n(&opd2404_dpu_detach_stats[i], __ATOMIC_RELAXED);
-    snprintf(text, sizeof(text),
+    snprintf(text, capacity,
         "accept(full=%u detach1=%u two_layer=%u) flips(detach1=%u two_layer=%u) reject(total=%u reason=%u upd=%#x dis=%#x bg=%#x opt=%#x/%#x/%#x layers=%#x)\n"
         "last_l0: surf=%ux%u fmt=%#x stride=%u src=(%u,%u,%u,%u) dst=(%u,%u,%u,%u)\n"
         "last_l1: surf=%ux%u src=(%u,%u,%u,%u) dst=(%u,%u,%u,%u)\n"
@@ -1936,7 +2015,10 @@ pad_dpu_detach_status SYSCTL_HANDLER_ARGS
         s[34], s[35], s[36], s[37], s[38], s[39], s[40], s[41], s[42], s[43],
         s[24], s[25], s[26], s[27], s[28], s[29], s[30], s[31],
         s[44], s[45], s[46], s[47], s[48], s[49], s[50], s[51]);
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    text[capacity - 1] = '\0';
+    int error = SYSCTL_OUT(req, text, strlen(text) + 1);
+    kfree_data(text, capacity);
+    return error;
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_detach, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_dpu_detach_status, "A", "OPD2404 DPU direct-scanout detached layer and QSEED4 telemetry");

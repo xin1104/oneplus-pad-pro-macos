@@ -19,6 +19,9 @@ patch = device / "patches/armcpu/opd2404-spi-ipi-routes.patch"
 subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", str(patch)],
                cwd=overlay, check=True)
 
+with (overlay / "ArmCpu.cpp").open("a") as output:
+    output.write("\n" + (device / "package/PadS2IdleTimer.inc").read_text())
+
 recipe_path = tree / "scripts/build-arm-driver.py"
 recipe = recipe_path.read_text()
 original_source = "source = ROOT / 'drivers' / directory / filename"

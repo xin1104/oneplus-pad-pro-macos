@@ -418,10 +418,12 @@ index 943bcbf..157debb 100644
      const uint32_t bit = 1U << (intid % 32);
      if (intid >= 32 && (keep[intid / 32] & bit) != 0) {
        keep[intid / 32] &= ~bit;
-@@ -1993,6 +2261,227 @@ extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
+@@ -1993,6 +2261,237 @@ extern "C" IOReturn armcpu_spi_mask (uint32_t intid, bool masked)
    return kIOReturnSuccess;
  }
  
++static volatile uint32_t gS2IdlePpi27MuteMask = 0;
++
 +extern "C" void __attribute__((noreturn)) armcpu_emergency_reset (uint32_t eoiIntId, bool hasEoi)
 +{
 +  armcpuWdtDoReset (static_cast<uint64_t> (eoiIntId), hasEoi);
@@ -581,13 +583,21 @@ index 943bcbf..157debb 100644
 +      (void)waitClear (rd, 0x14, 4U);
 +    }
 +    const uintptr_t sgi = rd + 0x10000;
-+    if ((read32 (sgi, 0x100) & kSgiPpiEnable) != kSgiPpiEnable) {
++    const bool muteTimerPpi = ((__atomic_load_n (&gS2IdlePpi27MuteMask, __ATOMIC_ACQUIRE) & (1U << core)) != 0U);
++    const uint32_t wantEnable = muteTimerPpi ? 1U : kSgiPpiEnable;
++    if (muteTimerPpi) {
++      write32 (sgi, 0x180, (1U << kVirtualTimerPpi) | (1U << kPmuPpi));
++      write32 (sgi, 0x280, (1U << kVirtualTimerPpi) | (1U << kPmuPpi));
++      (void)waitClear (rd, 0x00, 1U << 3);
++    }
++    if ((read32 (sgi, 0x100) & wantEnable) != wantEnable) {
 +      write32 (sgi, 0x80, 0xffffffffU);
 +      write32 (sgi, 0xd00, 0U);
 +      for (unsigned offset = 0x400; offset < 0x420; offset += 4) {
 +        write32 (sgi, offset, offset == 0x418 ? 0x60808080U : 0x80808080U);
 +      }
-+      write32 (sgi, 0x100, kSgiPpiEnable);
++      write32 (sgi, 0x100, wantEnable);
++      (void)waitClear (rd, 0x00, 1U << 3);
 +      __asm__ volatile ("dsb sy" ::: "memory");
 +    }
 +  }

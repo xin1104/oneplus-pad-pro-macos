@@ -15,3 +15,4 @@ opd2404-pmap-batch-wimg-flush.patch
 opd2404-builtin-boot-args.patch
 opd2404-no-cpu-frequency.patch
 opd2404-exec-firmlink-path.patch
+opd2404-s2idle.patch

@@ -30,6 +30,7 @@ inline unsigned diagnosticWindowSeconds()
 inline int32_t call(uint64_t function, uint64_t argument = 0, uint64_t second = 0,
                     uint64_t *state = nullptr)
 {
+#if defined(__aarch64__)
     register uint64_t x0 __asm__("x0") = function;
     register uint64_t x1 __asm__("x1") = argument;
     register uint64_t x2 __asm__("x2") = second;
@@ -40,31 +41,71 @@ inline int32_t call(uint64_t function, uint64_t argument = 0, uint64_t second = 
     if (state)
         *state = x1;
     return static_cast<int32_t>(x0);
+#else
+    (void)function;
+    (void)argument;
+    (void)second;
+    if (state)
+        *state = 0;
+    return -1;
+#endif
+}
+
+enum class QueryStatus : uint8_t {
+    kDisabled = 0,
+    kEnabled = 1,
+    kError = 2,
+};
+
+inline QueryStatus queryEnabled()
+{
+    uint64_t state = 0;
+    if (call(0x86000006, 0, 0, &state) != 0)
+        return QueryStatus::kError;
+    return ((state & ((1ULL << 31) | 1)) == 1) ? QueryStatus::kEnabled : QueryStatus::kDisabled;
 }
 
 inline bool enabled()
 {
-    uint64_t state = 0;
-    return call(0x86000006, 0, 0, &state) == 0 && (state & ((1ULL << 31) | 1)) == 1;
+    return queryEnabled() == QueryStatus::kEnabled;
 }
 
 inline bool refresh()
 {
-    return enabled() && call(0x86000007) == 0;
+    return queryEnabled() == QueryStatus::kEnabled && call(0x86000007) == 0;
+}
+
+// Pure evaluation of whether a sleep watchdog tick succeeded for Gunyah WDT:
+// never treat an SMC status query failure (kError) as "disabled", and if Gunyah
+// was armed at sleep entry (gunyahExpected), require an explicit successful refresh.
+inline bool evalSleepTickOk(bool pmicAttempted, bool pmicOk, bool gunyahExpected,
+                            QueryStatus gunyahBefore, bool gunyahRefreshed)
+{
+    const bool gunyahTickValid =
+        gunyahRefreshed || (!gunyahExpected && gunyahBefore == QueryStatus::kDisabled);
+    return (!pmicAttempted || pmicOk) && gunyahTickValid;
 }
 
 inline uint64_t counter()
 {
+#if defined(__aarch64__)
     uint64_t ticks;
     __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(ticks));
     return ticks;
+#else
+    return 0;
+#endif
 }
 
 inline uint64_t frequency()
 {
+#if defined(__aarch64__)
     uint64_t ticksPerSecond;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(ticksPerSecond));
     return ticksPerSecond;
+#else
+    return 0;
+#endif
 }
 
 }
