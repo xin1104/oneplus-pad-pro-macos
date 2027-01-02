@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSThermalNotification.h>
+#include <libproc.h>
 #include <notify.h>
 #include <os/log.h>
 #include <signal.h>
@@ -53,6 +54,7 @@ static int gPogoPalmNotifyToken = NOTIFY_TOKEN_INVALID;
 static int gTouchWakeEnabled = OPD2404_TOUCH_WAKE_DEFAULT;
 static int gTouchWakeNotifyToken = NOTIFY_TOKEN_INVALID;
 static PadAutoSleepGuard gAutoSleep;
+static PadSleepBlockerLogState gSleepBlockerLog;
 static uint32_t gAutoSleepDelaySec = OPD2404_AUTO_SLEEP_DEFAULT_SEC;
 static int gAutoSleepNotifyToken = NOTIFY_TOKEN_INVALID;
 static NSTimer *gAutoSleepFastTimer = nil;
@@ -155,27 +157,128 @@ static bool is_display_asleep(void) {
     return false;
 }
 
-static bool has_sleep_blocking_assertion(void) {
+static bool has_sleep_blocking_assertion(char *summaryBuf, size_t summaryCap) {
+    if (summaryBuf && summaryCap > 0u) {
+        summaryBuf[0] = '\0';
+    }
     CFDictionaryRef status = NULL;
     if (IOPMCopyAssertionsStatus(&status) != kIOReturnSuccess || !status) {
+        if (status) CFRelease(status);
         /* 查询失败时保守拦截自动深睡，避免误中断活跃任务 */
+        if (summaryBuf && summaryCap > 0u) {
+            snprintf(summaryBuf, summaryCap, "api_error:IOPMCopyAssertionsStatus");
+        }
         return true;
     }
     NSDictionary *dict = CFBridgingRelease(status);
-    NSArray<NSString *> *keys = @[
-        @"PreventUserIdleSystemSleep",
-        @"PreventSystemSleep",
-        @"NoIdleSleepAssertion",
-        @"ExternalMedia",
-        @"PreventUserIdleDisplaySleep",
-    ];
-    for (NSString *key in keys) {
-        id val = dict[key];
+    static const char *const kBlockingTypes[] = {
+        "PreventUserIdleSystemSleep",
+        "PreventSystemSleep",
+        "NoIdleSleepAssertion",
+        "ExternalMedia",
+        "PreventUserIdleDisplaySleep",
+        "NoDisplaySleepAssertion",
+    };
+    char aggSummary[OPD2404_SLEEP_BLOCKER_SUMMARY_CAP];
+    size_t aggUsed = 0u;
+    aggSummary[0] = '\0';
+    bool blocked = false;
+    for (size_t i = 0u; i < sizeof(kBlockingTypes) / sizeof(kBlockingTypes[0]); ++i) {
+        if (!opd2404_is_sleep_blocking_assertion_type(kBlockingTypes[i])) continue;
+        NSString *key = [NSString stringWithUTF8String:kBlockingTypes[i]];
+        id val = key ? dict[key] : nil;
         if ([val isKindOfClass:[NSNumber class]] && [(NSNumber *)val intValue] > 0) {
-            return true;
+            blocked = true;
+            int count = [(NSNumber *)val intValue];
+            int n = snprintf(aggSummary + aggUsed, sizeof(aggSummary) - aggUsed,
+                             "%s%s=%d", aggUsed > 0u ? "," : "aggregate:", kBlockingTypes[i], count);
+            if (n > 0) {
+                size_t rem = sizeof(aggSummary) - aggUsed;
+                aggUsed += ((size_t)n < rem) ? (size_t)n : (rem - 1u);
+            }
         }
     }
-    return false;
+    if (!blocked) {
+        return false;
+    }
+    if (!summaryBuf || summaryCap == 0u) {
+        return true;
+    }
+
+    /* 仅只读归因当前阻睡进程与断言名，绝不强杀或释放用户进程持有的合法电源断言。 */
+    CFDictionaryRef byProcRef = NULL;
+    IOReturn byProcRc = IOPMCopyAssertionsByProcess(&byProcRef);
+    if (byProcRc == kIOReturnSuccess && byProcRef) {
+        NSDictionary *byProc = CFBridgingRelease(byProcRef);
+        PadSleepBlockerList list;
+        opd2404_sleep_blocker_list_init(&list);
+        NSString *typeKey = (__bridge NSString *)kIOPMAssertionTypeKey;
+        NSString *nameKey = (__bridge NSString *)kIOPMAssertionNameKey;
+        NSString *levelKey = (__bridge NSString *)kIOPMAssertionLevelKey;
+        for (id pidKey in byProc) {
+            id entriesObj = byProc[pidKey];
+            if (![entriesObj isKindOfClass:[NSArray class]]) continue;
+            int32_t pid = [pidKey respondsToSelector:@selector(intValue)] ? (int32_t)[pidKey intValue] : -1;
+            char procBuf[OPD2404_SLEEP_BLOCKER_PROC_CAP];
+            procBuf[0] = '\0';
+            if (pid > 0) {
+                if (proc_name((int)pid, procBuf, (uint32_t)sizeof(procBuf)) <= 0) {
+                    procBuf[0] = '\0';
+                } else {
+                    procBuf[sizeof(procBuf) - 1u] = '\0';
+                }
+            }
+            for (id itemObj in (NSArray *)entriesObj) {
+                if (![itemObj isKindOfClass:[NSDictionary class]]) continue;
+                NSDictionary *entry = (NSDictionary *)itemObj;
+                id levelObj = entry[levelKey];
+                if ([levelObj isKindOfClass:[NSNumber class]] && [(NSNumber *)levelObj intValue] <= 0) {
+                    continue;
+                }
+                id typeObj = entry[typeKey];
+                if (![typeObj isKindOfClass:[NSString class]]) continue;
+                const char *typeStr = [(NSString *)typeObj UTF8String];
+                if (!opd2404_is_sleep_blocking_assertion_type(typeStr)) continue;
+                const char *procStr = procBuf;
+                if (!procStr[0]) {
+                    id procNameObj = entry[@"Process Name"];
+                    if ([procNameObj isKindOfClass:[NSString class]]) {
+                        procStr = [(NSString *)procNameObj UTF8String];
+                    }
+                }
+                id nameObj = entry[nameKey];
+                const char *nameStr = [nameObj isKindOfClass:[NSString class]]
+                                          ? [(NSString *)nameObj UTF8String]
+                                          : "";
+                (void)opd2404_sleep_blocker_list_add(&list, pid, procStr, typeStr, nameStr);
+            }
+        }
+        if (opd2404_sleep_blocker_list_format(&list, summaryBuf, summaryCap) > 0u) {
+            return true;
+        }
+        snprintf(summaryBuf, summaryCap, "%s", aggSummary[0] ? aggSummary : "aggregate:unknown");
+    } else {
+        if (byProcRef) CFRelease(byProcRef);
+        snprintf(summaryBuf, summaryCap, "%s (by_process_err=0x%x)",
+                 aggSummary[0] ? aggSummary : "aggregate:unknown", (unsigned)byProcRc);
+    }
+    return true;
+}
+
+static void log_sleep_blocker_state(bool displayAsleep, bool blocked, const char *summary, uint64_t nowMs) {
+    enum PadSleepBlockerLogAction act = opd2404_sleep_blocker_log_step(
+        &gSleepBlockerLog, displayAsleep, blocked, summary, nowMs);
+    if (act == PAD_SLEEP_BLOCKER_LOG_ACTIVE) {
+        os_log(gLog, "息屏阻睡断言归因 (auto_sleep=%u s, held=%llu s, suppressed=%u): %{public}s",
+               (unsigned)gAutoSleepDelaySec,
+               (unsigned long long)(gSleepBlockerLog.last_blocked_ms / 1000ULL),
+               (unsigned)gSleepBlockerLog.last_suppressed_polls,
+               gSleepBlockerLog.last_summary);
+    } else if (act == PAD_SLEEP_BLOCKER_LOG_CLEARED) {
+        os_log(gLog, "息屏阻睡断言已清除 (held=%llu s, suppressed=%u)",
+               (unsigned long long)(gSleepBlockerLog.last_blocked_ms / 1000ULL),
+               (unsigned)gSleepBlockerLog.last_suppressed_polls);
+    }
 }
 
 static bool trigger_auto_deep_sleep(uint32_t delay_sec) {
@@ -294,8 +397,16 @@ static void evaluate_auto_sleep_guard(bool allowTimer, bool asleep, bool otaActi
         bool assertionBlocks = false;
         bool dpActive = false;
         bool usbHostActive = false;
+        char blockerSummary[OPD2404_SLEEP_BLOCKER_SUMMARY_CAP];
+        blockerSummary[0] = '\0';
+        uint64_t nowMs = monotonic_ms();
+        if (asleep) {
+            assertionBlocks = has_sleep_blocking_assertion(blockerSummary, sizeof(blockerSummary));
+            log_sleep_blocker_state(true, assertionBlocks, blockerSummary, nowMs);
+        } else {
+            log_sleep_blocker_state(false, false, "", nowMs);
+        }
         if (enabled && asleep) {
-            assertionBlocks = has_sleep_blocking_assertion();
             char dpBuf[4096];
             if (read_sysctl_string("hw.opd2404_dp_status", dpBuf, sizeof(dpBuf))) {
                 dpActive = opd2404_dp_status_is_active(dpBuf);
@@ -314,7 +425,7 @@ static void evaluate_auto_sleep_guard(bool allowTimer, bool asleep, bool otaActi
         sample.dp_active = dpActive;
         sample.usb_host_active = usbHostActive;
         sample.ota_active = otaActive;
-        sample.now_ms = monotonic_ms();
+        sample.now_ms = nowMs;
 
         enum PadAutoSleepAction act = opd2404_auto_sleep_step_ex(&gAutoSleep, &sample, otaProbeUnknown);
         if (act == PAD_AUTO_SLEEP_ACTION_SLEEP) {
@@ -330,8 +441,14 @@ static void evaluate_auto_sleep_guard(bool allowTimer, bool asleep, bool otaActi
 static void poll_auto_sleep_guard(bool allowTimer) {
     /* 仅在主队列读写，合并定时器与控制命令触发的重叠探测。 */
     static bool probePending = false;
-    if (!gAutoSleepDelaySec || !is_display_asleep()) {
+    bool asleep = is_display_asleep();
+    if (!asleep) {
         evaluate_auto_sleep_guard(allowTimer, false, false, false);
+        return;
+    }
+    if (!gAutoSleepDelaySec) {
+        /* 即使默认关闭自动深睡（0），息屏期间仍以 15 秒主定时器低频记录阻睡断言归因，不启动快速定时器。 */
+        evaluate_auto_sleep_guard(allowTimer, true, false, false);
         return;
     }
     /* --once 不等待后台探测。写盘锁/运行时锁被占用或 OTA 状态未知时保守阻止深睡。 */
@@ -347,11 +464,12 @@ static void poll_auto_sleep_guard(bool allowTimer) {
             probePending = false;
             if (__atomic_load_n(&gStopping, __ATOMIC_ACQUIRE)) return;
             /* 探测期间可能已亮屏、关闭自动深睡或开始 CLI / SSH / 运行时锁写盘。 */
-            bool asleep = gAutoSleepDelaySec > 0u && is_display_asleep();
+            bool asleepNow = is_display_asleep();
+            bool autoSleepOn = (gAutoSleepDelaySec > 0u);
             bool lockHeld = is_install_lock_held();
-            bool otaActive = asleep && (lockHeld || state == PAD_BOOTD_OTA_RUNNING);
-            bool otaUnknown = asleep && !otaActive && (state == PAD_BOOTD_OTA_UNKNOWN);
-            evaluate_auto_sleep_guard(true, asleep, otaActive, otaUnknown);
+            bool otaActive = asleepNow && autoSleepOn && (lockHeld || state == PAD_BOOTD_OTA_RUNNING);
+            bool otaUnknown = asleepNow && autoSleepOn && !otaActive && (state == PAD_BOOTD_OTA_UNKNOWN);
+            evaluate_auto_sleep_guard(true, asleepNow, otaActive, otaUnknown);
         });
     });
 }
@@ -759,6 +877,7 @@ static void system_power_callback(void *refCon, io_service_t service, natural_t 
             uint64_t nowMs = monotonic_ms();
             opd2404_power_guard_on_wake(&gGuard, nowMs);
             opd2404_auto_sleep_on_wake(&gAutoSleep, nowMs);
+            opd2404_sleep_blocker_log_reset(&gSleepBlockerLog);
             update_auto_sleep_fast_timer(false);
             os_log(gLog, "系统唤醒：重置极低电量保护与自动深睡宽限期");
             break;
@@ -1121,6 +1240,7 @@ int main(int argc, char **argv) {
         uint64_t bootMs = monotonic_ms();
         opd2404_power_guard_init(&gGuard, bootMs);
         opd2404_auto_sleep_init(&gAutoSleep, bootMs);
+        opd2404_sleep_blocker_log_init(&gSleepBlockerLog);
         opd2404_perf_init(&gPerf);
         opd2404_lpm_init(&gLpm);
         load_perf_baseline();
