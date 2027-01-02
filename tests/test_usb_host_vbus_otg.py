@@ -46,9 +46,10 @@ class UsbHost(unittest.TestCase):
 #include <cstdint>
 constexpr unsigned kMillisecondScale=1;
 unsigned now, hints;
-bool stopped=true, owned;
+bool stopped=true, ppsStopped=true, owned;
 void clock_interval_to_deadline(unsigned ms,unsigned,uint64_t *d) {*d=now+ms;}
 bool opd2404_svooc_stopped(bool) {return stopped;}
+bool opd2404_pps_stopped() {return ppsStopped;}
 bool opd2404_wcd_pump_owned() {return owned;}
 void hint(int on) {hints=on;}
 auto qcom_dwc3_otg_hint=&hint;
@@ -59,13 +60,15 @@ struct Session {
     PadChargerState chg;
     SetCmd activeCmd,cmdQueue[16];
     uint8_t cmdHead,cmdTail;
-    bool changed,cmdWaiting,prepareSleep,pumpAttempt,pumpIcl,recovering;
+    bool changed,cmdWaiting,prepareSleep,pumpAttempt,pumpIcl,recovering,ppsAttempt,ppsRecovering;
 """ + part(PMIC, "    bool otgInitPending;", "    uint8_t ucsiTx") + """
 };
 void pumpStop(Session *s) {s->pumpAttempt=false;stopped=false;}
+enum {PadPpsPort=1};
+void ppsStop(Session *s, uint8_t) {s->ppsAttempt=false;ppsStopped=false;}
 enum {kRoleNone,kRoleDevice,kRoleHost,kUcsiPartnerDfp=1,kUcsiPartnerUfp=2,kUcsiPartnerCableUfp=4};
 """ + part(PMIC, "bool enqueueSetCmd(", "void pumpStop(") + part(
-            PMIC, "void otgAck(", "void state(void *ctx") + part(
+            PMIC, "void otgAck(", "void ppsSetPhase(") + part(
             DWC, "static int autoRole(", "static void cableChanged()") + r"""
 int main() {
     constexpr unsigned connected=1u<<19,src=connected|(1u<<20),sink=connected|(1u<<29);
@@ -202,6 +205,17 @@ int main() {
     // 已识别 Source 时撤销重武装，不能让角色命令抢在升压之前。
     now+=2000;s.otgRearmPending=true;
     assert(poll(src) && !s.otgRearmPending && s.cmdTail==4);
+    ack(24,1);
+
+    // PPS 双泵会话未完全停稳前不得开启 OTG 5V 升压。
+    s={};s.otgApplied=1;s.ppsAttempt=true;
+    r={};r.valid=(1u<<FieldCount)-1;
+    r.value[CidStatus]=r.value[TypecMode]=1;
+    ++gen;
+    assert(poll(src) && !s.ppsAttempt && !s.cmdTail);
+    assert(poll(src) && !s.cmdTail);
+    ppsStopped=true;
+    assert(poll(src) && s.cmdTail==1);
     ack(24,1);
 }
 """

@@ -191,7 +191,9 @@ public:
         const bool fullyCharged = (present && v[Status] == 4);
         PadChargerState chg{};
         const bool haveChg = opd2404_charger_state(&chg);
-        const bool pump = online && haveChg && chg.mode == PadModeSupervooc;
+        const bool svoocPump = online && haveChg && chg.mode == PadModeSupervooc;
+        const bool ppsPump = online && haveChg && chg.ppsActive != 0;
+        const bool pump = svoocPump || ppsPump;
         // The firmware can report CHARGING while the adapter is supplying only
         // part of the system load. The gauge measures the current into the cell.
         const bool charging = (present && online &&
@@ -267,11 +269,15 @@ public:
             bd->release();
         }
         // PMIC does not report a reason code. Leave ChargerData absent.
-        const uint32_t usbMv = pump ? chg.pumpVbusMv :
-            (online && (valid & (1u << UsbVoltage)) && v[UsbVoltage] > 0 ? uint32_t(v[UsbVoltage]/1000) : 0);
-        const uint32_t usbMa = pump ? chg.pumpIbusMa :
-            (online && (valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0 ? uint32_t(v[UsbCurrent]/1000) : 0);
-        const uint32_t inMw = pump ? chg.pumpPowerMw : uint32_t(uint64_t(usbMv)*usbMa/1000);
+        const uint32_t buckMv = (online && (valid & (1u << UsbVoltage)) && v[UsbVoltage] > 0) ? uint32_t(v[UsbVoltage] / 1000) : 0u;
+        const uint32_t buckMa = (online && (valid & (1u << UsbCurrent)) && v[UsbCurrent] > 0) ? uint32_t(v[UsbCurrent] / 1000) : 0u;
+        const uint32_t usbMv = svoocPump ? chg.pumpVbusMv :
+            (ppsPump ? (chg.pumpVbusMv ? chg.pumpVbusMv : buckMv) : buckMv);
+        const uint32_t usbMa = svoocPump ? chg.pumpIbusMa :
+            (ppsPump ? (chg.pumpIbusMa + buckMa) : buckMa);
+        const uint32_t inMw = svoocPump ? chg.pumpPowerMw :
+            (ppsPump ? (chg.pumpPowerMw + uint32_t(uint64_t(buckMv ? buckMv : usbMv) * buckMa / 1000u))
+                     : uint32_t(uint64_t(usbMv) * usbMa / 1000u));
         const int64_t battPowerMw = -int64_t(v[Voltage])*v[Current]/1000000000LL;
         int64_t sysLoadMw = online ? (int64_t(inMw) - battPowerMw) : (-battPowerMw);
         if (sysLoadMw < 0) sysLoadMw = 0;
@@ -294,7 +300,9 @@ public:
         }
         if (online) {
             const char *desc = "USB Power Adapter";
-            if (haveChg) {
+            if (ppsPump) {
+                desc = "USB-C PD PPS Fast Charger";
+            } else if (haveChg) {
                 switch (chg.mode) {
                 case PadModeSupervooc: desc = "SUPERVOOC"; break;
                 case PadModeVooc: desc = "VOOC"; break;
@@ -316,7 +324,7 @@ public:
                 if (usbMv) putU32("AdapterVoltage", usbMv);
                 if (usbMa) putU32("Current", usbMa);
                 putU32("Watts", (inMw + 500u)/1000u);
-                ad->setObject("SUPERVOOC", pump ? kOSBooleanTrue : kOSBooleanFalse);
+                ad->setObject("SUPERVOOC", svoocPump ? kOSBooleanTrue : kOSBooleanFalse);
                 ad->setObject("IsWireless", kOSBooleanFalse);
                 if (OSString *s = OSString::withCString(desc)) {
                     ad->setObject("Name", s);
@@ -331,13 +339,21 @@ public:
             clearReading("AdapterDetails");
         }
         if (haveChg) {
-            if (OSDictionary *cc = OSDictionary::withCapacity(42)) {
+            if (OSDictionary *cc = OSDictionary::withCapacity(52)) {
                 auto putU32 = [&](const char *k, uint32_t val) {
                     if (OSNumber *n = OSNumber::withNumber(val, 32)) { cc->setObject(k, n); n->release(); }
                 };
                 putU32("FastChargeEnabled", chg.fastchgEnabled);
                 putU32("Mode", chg.mode);
                 putU32("InputPowerMW", inMw);
+                putU32("PpsActive", chg.ppsActive);
+                putU32("PpsPhase", chg.ppsPhase);
+                putU32("PpsFault", chg.ppsFault);
+                putU32("PpsRequestedMV", chg.ppsRequestedMv);
+                putU32("PpsRequestedMA", chg.ppsRequestedMa);
+                putU32("PpsTargetMA", chg.ppsTargetMa);
+                putU32("PpsApdoMaxMA", chg.ppsApdoMaxMa);
+                putU32("PpsPathDropMV", chg.ppsPathDropMv);
                 putU32("VoocPhase", chg.voocPhase);
                 putU32("VoocFault", chg.voocFault);
                 putU32("VoocModel", chg.voocModel);

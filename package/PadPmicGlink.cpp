@@ -13,6 +13,7 @@
 #include "PadBattery.h"
 #include "PadBatteryHeat.h"
 #include "PadSvoocProto.h"
+#include "PadPps.h"
 #include "PadWcdUsbss.h"
 
 extern "C" bool opd2404_svooc_update(const PadSvoocInputs *, PadChargerState *);
@@ -20,6 +21,13 @@ extern "C" bool opd2404_svooc_stopped(bool);
 extern "C" bool opd2404_svooc_available();
 extern "C" bool opd2404_svooc_retry();
 extern "C" void opd2404_svooc_irq();
+extern "C" bool opd2404_pps_available(void);
+extern "C" bool opd2404_pps_stopped(void);
+extern "C" bool opd2404_pps_prepare(uint32_t ucsiGen, PadPumpAdc outLeg[2], uint8_t *outStep);
+extern "C" bool opd2404_pps_enable_master(void);
+extern "C" bool opd2404_pps_enable_slave(void);
+extern "C" bool opd2404_pps_sample(uint32_t buckMw, PadPumpAdc outLeg[2], uint8_t *outFault);
+extern "C" bool opd2404_pps_stop(uint8_t reason);
 extern "C" int opd2404_charge_limit_pct __attribute__((weak_import));
 
 extern "C" {
@@ -181,6 +189,15 @@ struct Session {
     uint32_t dpUorRetries;
     uint64_t dpUorDeadline;
     uint32_t dpUorSentCount;
+    // USB-PD SPR PPS Dual-SC8547A high-current fast-charging state.
+    bool ppsAttempt, ppsRecovering, ppsFailed, ppsUnsupported, ppsWallBrick;
+    bool ppsPdoQueryPending, ppsPdoWaiting, ppsStepDownSent, ppsRecoverSent, ppsPrepCmdsSent;
+    uint8_t ppsCenterSteps, ppsLastScStep;
+    uint32_t ppsGeneration, ppsSessionCeilingMa, ppsErrors;
+    uint64_t ppsPdoDeadline, ppsSettleUntil, ppsKeepaliveAt, ppsStartedAt, ppsRetryAt, ppsRecoverDeadline, ppsLastMonitorAt;
+    PadPpsApdo ppsApdo;
+    PadPpsRegState ppsReg;
+    PadPumpAdc ppsLegs[2];
 };
 struct PowerTrace {
     unsigned cycles, up, rx, tx, published;
@@ -236,6 +253,7 @@ volatile unsigned fastrpcLinkUp;
 volatile unsigned fastrpcActive;
 volatile unsigned audioActive;
 volatile int fastchgEnabled = 1;
+volatile int ppsEnabled = 1;
 volatile int otgEnabled = 1;
 volatile int heatOffEnabled = 1; // boot argument opd2404-heat-off=0 disables emergency thermal shutdown
 unsigned started;
@@ -798,6 +816,7 @@ void evaluateFastCharge(Session *s, const PadBatteryReading &r) {
     const uint64_t now = mach_absolute_time();
     if (!s->classifyUntil) clock_interval_to_deadline(2000,kMillisecondScale,&s->classifyUntil);
     const bool identifying = now < s->classifyUntil || s->retryAt || s->otgInitPending ||
+        s->chg.ppsPending ||
         (enabled && !s->pumpFailed && s->pumpCandidate) ||
         !(valid & (1u << AdapterSubtype)) || v[AdapterSubtype] == 1 || v[AdapterSubtype] == 2;
     const bool allowHv = !identifying && normalBand && !vbusOverVolt && !isFullOrTail;
@@ -1171,6 +1190,8 @@ bool staleOtgBoost(const Session *s, const SetCmd &cmd, bool valid, uint32_t gen
     return cmd.fromSource ? !valid || !otgSource(status) : valid && (status & (1u << 19));
 }
 
+void ppsStop(Session *s, uint8_t reason);
+
 bool otgControl(Session *s, const PadBatteryReading &r, bool enabled,
                 bool ucsi, uint32_t generation, uint32_t status, bool settled, uint64_t now)
 {
@@ -1198,8 +1219,10 @@ bool otgControl(Session *s, const PadBatteryReading &r, bool enabled,
     const bool on = valid(OtgVbus) && v[OtgVbus] == 1;
     if (settled) s->otgInitPending = false;
     if (source && s->pumpAttempt) pumpStop(s);
+    if (source && s->ppsAttempt) ppsStop(s, PadPpsPort);
     const bool safe = !s->pumpAttempt && !s->pumpIcl && !s->recovering &&
-        opd2404_svooc_stopped(false) && !opd2404_wcd_pump_owned();
+        !s->ppsAttempt && !s->ppsRecovering &&
+        opd2404_svooc_stopped(false) && opd2404_pps_stopped() && !opd2404_wcd_pump_owned();
     // 自供电压可能使 Online 置位。外部已有电压时不得从零启动升压。
     const bool canStart = offline && uv >= 0 && uv <= 800000;
     const bool newSource = src && source && generation != s->otgGeneration;
@@ -1265,10 +1288,628 @@ bool otgControl(Session *s, const PadBatteryReading &r, bool enabled,
     return source || src || active;
 }
 
+// Silicon-aligned USB-PD SPR PPS Dual-SC8547A controller.
+// Runs serialized on caihong-pmic-glink under glinkLock; never touches WCD DP/DM or suspends buck (ICL stays 500 mA).
+void ppsSetPhase(Session *s, uint8_t phase) {
+    s->chg.ppsPhase = phase;
+    if (phase > s->chg.ppsHighWaterPhase) s->chg.ppsHighWaterPhase = phase;
+}
+
+void ppsResetSession(Session *s, bool clearSticky = false) {
+    s->ppsAttempt = false;
+    s->ppsRecovering = false;
+    s->ppsFailed = false;
+    s->ppsUnsupported = false;
+    s->ppsPdoQueryPending = false;
+    s->ppsPdoWaiting = false;
+    s->ppsStepDownSent = false;
+    s->ppsRecoverSent = false;
+    s->ppsPrepCmdsSent = false;
+    s->ppsCenterSteps = 0;
+    s->ppsLastScStep = 0;
+    s->ppsGeneration = 0;
+    s->ppsSessionCeilingMa = 0;
+    s->ppsErrors = 0;
+    s->ppsPdoDeadline = 0;
+    s->ppsSettleUntil = 0;
+    s->ppsKeepaliveAt = 0;
+    s->ppsStartedAt = 0;
+    s->ppsRetryAt = 0;
+    s->ppsRecoverDeadline = 0;
+    s->ppsLastMonitorAt = 0;
+    s->ppsApdo = {};
+    s->ppsReg = {};
+    s->ppsLegs[0] = {};
+    s->ppsLegs[1] = {};
+    auto &c = s->chg;
+    c.ppsActive = 0;
+    c.ppsPending = 0;
+    c.ppsPhase = PadPpsIdle;
+    c.ppsFault = PadPpsOk;
+    c.ppsPdoPos = 0;
+    c.ppsRetries = 0;
+    c.ppsRequestedMv = 0;
+    c.ppsRequestedMa = 0;
+    c.ppsApdoMaxMv = 0;
+    c.ppsApdoMaxMa = 0;
+    c.ppsTargetMa = 0;
+    c.ppsPathDropMv = 0;
+    c.ppsLegMa[0] = c.ppsLegMa[1] = 0;
+    if (clearSticky) {
+        s->ppsWallBrick = false;
+        c.ppsHighWaterPhase = 0;
+        c.ppsLastFault = 0;
+        c.ppsGate = 0;
+        c.ppsPdoBytes = 0;
+        c.ppsPdoCount = 0;
+        c.ppsRawApdo = 0;
+    }
+}
+
+void ppsStop(Session *s, uint8_t reason) {
+    // Mandatory fail-closed order: disable both SC8547A pumps & restore PDQC OVP BEFORE stepping VBUS down to 5V.
+    (void)opd2404_pps_stop(reason);
+    const bool wasActive = s->ppsAttempt;
+    const bool hadHv = s->chg.ppsRequestedMv > 5000u || s->chg.ppsPhase >= PadPpsPreRamp;
+    s->ppsAttempt = false;
+    s->ppsPdoQueryPending = false;
+    s->ppsPdoWaiting = false;
+    s->ppsStepDownSent = false;
+    s->ppsPrepCmdsSent = false;
+    s->ppsSettleUntil = 0;
+    s->ppsKeepaliveAt = 0;
+    s->ppsStartedAt = 0;
+    s->ppsLastMonitorAt = 0;
+    s->ppsReg = {};
+    s->chg.ppsActive = 0;
+    s->chg.ppsFault = reason;
+    if (reason != PadPpsOk) s->chg.ppsLastFault = reason;
+    s->chg.ppsRequestedMv = 0;
+    s->chg.ppsRequestedMa = 0;
+    s->chg.ppsTargetMa = 0;
+    s->chg.ppsPathDropMv = 0;
+    s->chg.ppsLegMa[0] = s->chg.ppsLegMa[1] = 0;
+    s->chg.pumpVbusMv = s->chg.pumpIbusMa = s->chg.pumpPowerMw = 0;
+
+    const bool retryable = (reason == PadPpsPdoTimeout || reason == PadPpsCenterTimeout ||
+                            reason == PadPpsMasterStart || reason == PadPpsSlaveStart);
+    s->ppsRetryAt = 0;
+    if (retryable && s->chg.ppsRetries < 2u && !s->prepareSleep) {
+        const uint32_t delayMs = (reason == PadPpsPdoTimeout) ? 800u : 1500u;
+        clock_interval_to_deadline(delayMs, kMillisecondScale, &s->ppsRetryAt);
+    }
+    s->ppsFailed = true;
+    s->pumpFailed = true; // Skip 15s VOOC D+/D- timeout on pure PD/PPS adapters when falling back to 18W PD 9V.
+    s->ppsRecovering = wasActive && hadHv;
+    s->ppsRecoverSent = false;
+    s->ppsRecoverDeadline = 0;
+    if (s->ppsRecovering) {
+        s->chg.ppsPhase = PadPpsRecover5V;
+        clock_interval_to_deadline(1500, kMillisecondScale, &s->ppsRecoverDeadline);
+    } else {
+        s->chg.ppsPhase = PadPpsIdle;
+    }
+    s->changed = true;
+}
+
+void ppsAck(Session *s, bool accepted) {
+    const SetCmd &cmd = s->activeCmd;
+    if (cmd.op != kUsbSet) return;
+    if (cmd.id != kPadUsbPropPpsVolt && cmd.id != kPadUsbPropPpsCurr) return;
+    if (!s->ppsAttempt) return;
+    if (!accepted) {
+        ppsStop(s, PadPpsCmdErr);
+        return;
+    }
+    if (cmd.id == kPadUsbPropPpsCurr) {
+        const uint32_t settleMs = (s->chg.ppsPhase == PadPpsStartMaster || s->chg.ppsPhase == PadPpsStartSlave)
+            ? 450u : 360u;
+        clock_interval_to_deadline(settleMs, kMillisecondScale, &s->ppsSettleUntil);
+        clock_interval_to_deadline(kPadPpsKeepaliveMs, kMillisecondScale, &s->ppsKeepaliveAt);
+    }
+    s->changed = true;
+}
+
+void ppsOnPdoReply(Session *s, const uint8_t *data, uint32_t bytes) {
+    if (!s->ppsAttempt || s->chg.ppsPhase != PadPpsQueryPdo) return;
+    if (!data || bytes == 0) {
+        ppsStop(s, PadPpsPdoTimeout);
+        return;
+    }
+    PadPpsApdo apdo{};
+    const bool ok = padPpsParsePdoReply(data, bytes, &apdo);
+    s->chg.ppsPdoBytes = apdo.rawLen;
+    s->chg.ppsPdoCount = apdo.pdoCount;
+    s->chg.ppsRawApdo = apdo.rawPdo;
+    if (apdo.hasFixed5v && !apdo.usbCommOrDrd) {
+        s->ppsWallBrick = true;
+    }
+    if (!ok) {
+        if (apdo.hasFixed5v && apdo.pdoCount >= 1u) {
+            s->ppsUnsupported = true;
+            ppsStop(s, PadPpsNoApdo);
+        } else {
+            ppsStop(s, PadPpsPdoTimeout);
+        }
+        return;
+    }
+    s->ppsApdo = apdo;
+    s->chg.ppsPdoPos = apdo.pos;
+    s->chg.ppsApdoMaxMv = apdo.maxMv;
+    s->chg.ppsApdoMaxMa = apdo.maxMa;
+    const bool at5Now = (s->reading.valid & (1u << UsbVoltage)) &&
+        s->reading.value[UsbVoltage] >= 4000000 && s->reading.value[UsbVoltage] <= 5500000;
+    if (at5Now && s->chg.pdRequestedMv <= 5000u) {
+        ppsSetPhase(s, PadPpsPrepareSc);
+    } else {
+        ppsSetPhase(s, PadPpsStepDown5V);
+        clock_interval_to_deadline(2500, kMillisecondScale, &s->ppsRecoverDeadline);
+    }
+    s->changed = true;
+}
+
+bool ppsQueueRequest(Session *s, uint32_t mv, uint32_t ma) {
+    const uint32_t qMv = padPpsQuantizeMv(&s->ppsApdo, mv);
+    const uint32_t qMa = padPpsQuantizeMa(&s->ppsApdo, ma);
+    if (!qMv || !qMa) return false;
+    if (!enqueueSetCmd(s, kUsbSet, kPadUsbPropPpsVolt, qMv) ||
+        !enqueueSetCmd(s, kUsbSet, kPadUsbPropPpsCurr, qMa)) {
+        return false;
+    }
+    s->chg.ppsRequestedMv = qMv;
+    s->chg.ppsRequestedMa = qMa;
+    s->chg.pdRequestedMv = qMv;
+    return true;
+}
+
+bool ppsControl(Session *s, const PadBatteryReading &r, bool source) {
+    auto &c = s->chg;
+    const auto *v = r.value;
+    auto valid = [&](unsigned field) { return (r.valid & (1u << field)) != 0; };
+    const uint64_t now = mach_absolute_time();
+
+    uint32_t status = 0, generation = 0;
+    const bool haveUcsi = &qcom_ucsi_connection && qcom_ucsi_connection(&generation, &status);
+    c.ppsUcsiGen = generation;
+    c.ppsUcsiStatus = status;
+    const bool ucsiSink = haveUcsi && padPpsWallSink(status) && valid(TypecMode) && !v[TypecMode];
+    const bool rawOnline = valid(Online) && v[Online] == 1;
+    const bool ppsOnline = (s->ppsAttempt || s->ppsRecovering) &&
+        ucsiSink && (!s->ppsGeneration || generation == s->ppsGeneration) &&
+        !source && !s->otgOnline &&
+        valid(UsbVoltage) && v[UsbVoltage] >= 4000000 && v[UsbVoltage] <= 10800000;
+    const bool online = rawOnline || ppsOnline;
+    const bool discharged = valid(Online) && !v[Online] && valid(UsbVoltage) &&
+        v[UsbVoltage] >= 0 && v[UsbVoltage] <= 800000;
+    const bool detached = valid(Online) && !v[Online] && !source &&
+        ((valid(UsbVoltage) && v[UsbVoltage] >= 0 && v[UsbVoltage] < 1000000) ||
+         (!valid(UsbVoltage) && !s->ppsAttempt && valid(CidStatus) && !v[CidStatus] &&
+          valid(TypecCcOrientation) && !v[TypecCcOrientation]));
+    const bool at5 = valid(UsbVoltage) && v[UsbVoltage] >= 4000000 && v[UsbVoltage] <= 5500000;
+    const bool idle = !s->cmdWaiting && s->cmdHead == s->cmdTail && !s->ppsPdoWaiting && !s->ppsPdoQueryPending;
+
+    if (source && s->ppsAttempt) ppsStop(s, PadPpsPort);
+
+    if (detached) {
+        if (s->ppsAttempt) ppsStop(s, PadPpsPort);
+        const bool physicalUnplug = (!valid(CidStatus) || v[CidStatus] == 0) &&
+                                    (!valid(TypecCcOrientation) || v[TypecCcOrientation] == 0);
+        if (physicalUnplug && !s->ppsRecovering && opd2404_pps_stopped()) {
+            ppsResetSession(s, true);
+        }
+    }
+
+    if (s->ppsRecovering || (s->prepareSleep && (s->ppsAttempt || !opd2404_pps_stopped()))) {
+        if (s->ppsAttempt) ppsStop(s, PadPpsPort);
+        const bool stopped = opd2404_pps_stopped();
+        if (!stopped) (void)opd2404_pps_stop(PadPpsPort);
+        const bool busOff = detached || discharged;
+        const bool recoverTimeout = s->ppsRecoverDeadline && now >= s->ppsRecoverDeadline;
+        if (stopped && (at5 || busOff || recoverTimeout) && idle) {
+            s->ppsRecovering = false;
+            s->ppsRecoverSent = false;
+            s->ppsRecoverDeadline = 0;
+            c.ppsPhase = PadPpsIdle;
+            c.ppsActive = 0;
+            if (at5) {
+                c.hvStage = kHvIdle;
+                c.pdRequestedMv = 0;
+            }
+            return false;
+        }
+        if (stopped && online && !at5 && !source && !s->ppsRecoverSent && idle) {
+            enqueueSetCmd(s, kUsbSet, kUsbPropIcl, 500000u);
+            enqueueSetCmd(s, kBatterySet, kBattPropPdConfig, 5000u);
+            c.pdRequestedMv = 5000u;
+            s->ppsRecoverSent = true;
+        }
+        s->fastPollNeeded = true;
+        s->fastPollMs = 80u;
+        return true;
+    }
+
+    if (!s->ppsAttempt && !s->ppsRecovering && s->ppsGeneration && generation && generation != s->ppsGeneration &&
+        opd2404_pps_stopped()) {
+        ppsResetSession(s, false);
+    }
+
+    const int32_t adap = valid(AdapterType) ? v[AdapterType] : -1;
+    const int32_t sub = valid(AdapterSubtype) ? v[AdapterSubtype] : -1;
+    const bool isPpsAdapter = ((adap == 6 || adap == 7 || adap == 8) && sub <= 0) ||
+                              (ppsOnline && (adap == 0 || adap == 6 || adap == 7 || adap == 8) && sub <= 0);
+    const bool sink = ucsiSink && (!s->ppsAttempt || s->ppsGeneration == generation);
+    const bool usbOrDp = !&opd2404_usb_device_enumerated || opd2404_usb_device_enumerated() ||
+                         !&opd2404_dp_is_active || opd2404_dp_is_active();
+    const bool wallPps = online && isPpsAdapter && sink && !usbOrDp && !source && !s->otgOnline;
+
+    const bool enabled = __atomic_load_n(&fastchgEnabled, __ATOMIC_ACQUIRE) != 0 &&
+                         __atomic_load_n(&ppsEnabled, __ATOMIC_ACQUIRE) != 0;
+    const bool freshBase = valid(Capacity) && v[Capacity] >= 0 && v[Capacity] < 10000 &&
+        valid(Temperature) && v[Temperature] >= 1510 && v[Temperature] <= 4800 &&
+        valid(Current) && v[Current] >= -11000000 && v[Current] <= 11000000 &&
+        valid(Present) && v[Present] == 1 && valid(Voltage) && v[Voltage] >= 3404000 &&
+        v[Voltage] < 4455000 && valid(Status) && v[Status] != 4 &&
+        valid(UsbVoltage) && v[UsbVoltage] >= 4000000 && v[UsbVoltage] <= 10500000;
+    const int soc = freshBase ? (v[Capacity] + 50) / 100 : -1;
+    const int tempDeciC = freshBase ? (v[Temperature] / 10) : 0;
+    const uint32_t cellMv = freshBase ? uint32_t(v[Voltage] / 1000) : 0u;
+    const int limitPct = &opd2404_charge_limit_pct
+        ? __atomic_load_n(&opd2404_charge_limit_pct, __ATOMIC_ACQUIRE)
+        : OPD2404_CHARGE_LIMIT_DEFAULT_PCT;
+    c.ppsPending = (enabled && !s->ppsFailed && !s->ppsUnsupported && !s->prepareSleep &&
+                    online && isPpsAdapter && !source && !s->otgOnline &&
+                    (!freshBase || (soc >= 0 && soc < 98 && soc < limitPct && cellMv < 4400u)))
+        ? 1u : 0u;
+
+    if (s->ppsRetryAt && now >= s->ppsRetryAt && !s->ppsAttempt) {
+        s->ppsRetryAt = 0;
+        if (wallPps && freshBase && generation == s->ppsGeneration && enabled && !s->prepareSleep) {
+            ++c.ppsRetries;
+            s->ppsFailed = false;
+        }
+    }
+
+    if (!s->ppsAttempt) {
+        uint8_t gate = 0;
+        if (online) {
+            if (!isPpsAdapter) gate |= 0x01u;
+            if (!sink) gate |= 0x02u;
+            if (usbOrDp) gate |= 0x04u;
+            if ((&qcom_ucsi_ready && !qcom_ucsi_ready()) || !idle) gate |= 0x08u;
+            if (!freshBase || soc < 0 || soc >= 98 || soc >= limitPct ||
+                tempDeciC < 155 || tempDeciC > 445 || cellMv >= 4400u) gate |= 0x10u;
+            if (!opd2404_svooc_stopped(false) || !opd2404_pps_available()) gate |= 0x20u;
+            if (s->ppsFailed || s->ppsUnsupported) gate |= 0x40u;
+            if (!enabled || source || s->otgOnline || s->prepareSleep ||
+                s->pumpAttempt || s->pumpIcl || s->recovering || s->bypassActive ||
+                s->weSuspendedCharger || s->chg.thermalSuspended || s->otgInitPending) gate |= 0x80u;
+        }
+        c.ppsGate = gate;
+        if (!wallPps || !enabled || s->ppsFailed || s->ppsUnsupported || s->prepareSleep ||
+            s->pumpAttempt || s->pumpIcl || s->recovering || s->bypassActive ||
+            s->weSuspendedCharger || s->chg.thermalSuspended || s->otgInitPending) {
+            return false;
+        }
+        if (!freshBase || soc < 0 || soc >= 98 || soc >= limitPct ||
+            tempDeciC < 155 || tempDeciC > 445 || cellMv >= 4400u ||
+            !opd2404_svooc_stopped(false) || !opd2404_pps_available()) {
+            return false;
+        }
+        if ((&qcom_ucsi_ready && !qcom_ucsi_ready()) || !idle) {
+            s->fastPollNeeded = true;
+            s->fastPollMs = 50u;
+            return true;
+        }
+        if (&opd2404_sc8547_eval_policy &&
+            !opd2404_sc8547_eval_policy(soc, tempDeciC, PAD_CHARGE_PROTO_PD5V, uint32_t(v[UsbVoltage] / 1000), 0)) {
+            c.ppsGate |= 0x80u;
+            return false;
+        }
+        c.ppsGate = 0;
+        s->ppsAttempt = true;
+        s->ppsGeneration = generation;
+        s->ppsErrors = c.cmdErr + c.cmdTimeout;
+        s->ppsStepDownSent = false;
+        s->ppsPrepCmdsSent = false;
+        s->ppsCenterSteps = 0;
+        s->ppsLastScStep = 0;
+        s->ppsSessionCeilingMa = 0;
+        s->ppsReg = {};
+        s->ppsSettleUntil = 0;
+        s->ppsKeepaliveAt = 0;
+        s->ppsStartedAt = 0;
+        s->ppsLastMonitorAt = 0;
+        c.ppsActive = 0;
+        c.ppsFault = PadPpsOk;
+        // Inspect 0x10004 Source Capabilities FIRST before touching VBUS so Fixed-PD chargers are never disturbed.
+        ppsSetPhase(s, PadPpsQueryPdo);
+    }
+
+    // Active PPS session guard checks
+    const bool policyOk = !&opd2404_sc8547_eval_policy ||
+        opd2404_sc8547_eval_policy(soc, tempDeciC,
+            c.ppsActive ? PAD_CHARGE_PROTO_PPS_CP : PAD_CHARGE_PROTO_PD5V,
+            uint32_t(v[UsbVoltage] / 1000),
+            (valid(UsbCurrent) && v[UsbCurrent] > 0) ? uint32_t(v[UsbCurrent] / 1000) : 0u);
+    if (!wallPps || !freshBase || !enabled || s->prepareSleep || soc >= limitPct || soc >= 98 ||
+        !policyOk || s->ppsErrors != c.cmdErr + c.cmdTimeout) {
+        const uint8_t reason = !wallPps ? PadPpsPort : (!freshBase || !policyOk || soc >= limitPct || soc >= 98)
+            ? PadPpsLimitDone : PadPpsCmdErr;
+        ppsStop(s, reason);
+        return true;
+    }
+
+    const uint32_t buckMv = (valid(UsbVoltage) && v[UsbVoltage] > 0) ? uint32_t(v[UsbVoltage] / 1000) : 0u;
+    const uint32_t buckMa = (valid(UsbCurrent) && v[UsbCurrent] > 0) ? uint32_t(v[UsbCurrent] / 1000) : 0u;
+    const uint32_t buckMw = uint32_t(uint64_t(buckMv) * buckMa / 1000u);
+
+    auto publishPpsActive = [&]() {
+        c.fastchgEnabled = 1;
+        c.ppsActive = 1;
+        c.mode = PAD_CHARGE_PROTO_PD9V; // Keep Mode=6 so installed v0.6.88 PadCompanion displays PD Fast badge + full wattage.
+        c.hvStage = kHvActive9V;
+        c.targetIclUa = 500000u;
+        if (valid(UsbLimit) && v[UsbLimit] >= 0) c.appliedIclUa = uint32_t(v[UsbLimit]);
+        c.pumpVbusMv = (s->ppsLegs[0].vbus + s->ppsLegs[1].vbus) / 2u;
+        c.pumpIbusMa = s->ppsLegs[0].ibus + s->ppsLegs[1].ibus;
+        c.pumpPowerMw = padPumpPowerMw(s->ppsLegs);
+        c.adapterRatedWatts = s->ppsApdo.ratedWatts ? s->ppsApdo.ratedWatts : 45u;
+        c.ppsLegMa[0] = s->ppsLegs[0].ibus;
+        c.ppsLegMa[1] = s->ppsLegs[1].ibus;
+    };
+
+    if (!idle || (s->ppsSettleUntil && now < s->ppsSettleUntil)) {
+        if (c.ppsPhase >= PadPpsAcquire) {
+            publishPpsActive();
+            s->fastPollNeeded = true;
+            s->fastPollMs = 150u;
+        } else {
+            c.mode = PAD_CHARGE_PROTO_PD5V;
+            s->fastPollNeeded = true;
+            s->fastPollMs = 60u;
+        }
+        return true;
+    }
+
+    switch (c.ppsPhase) {
+    case PadPpsQueryPdo:
+        s->ppsPdoQueryPending = true;
+        s->fastPollNeeded = true;
+        s->fastPollMs = 50u;
+        return true;
+
+    case PadPpsStepDown5V:
+        if (at5) {
+            s->ppsStepDownSent = false;
+            s->ppsRecoverDeadline = 0;
+            c.hvStage = kHvIdle;
+            ppsSetPhase(s, PadPpsPrepareSc);
+            s->fastPollNeeded = true;
+            s->fastPollMs = 60u;
+            return true;
+        }
+        if (!s->ppsStepDownSent) {
+            enqueueSetCmd(s, kUsbSet, kUsbPropIcl, 500000u);
+            enqueueSetCmd(s, kBatterySet, kBattPropPdConfig, 5000u);
+            c.pdRequestedMv = 5000u;
+            s->ppsStepDownSent = true;
+        } else if (s->ppsRecoverDeadline && now >= s->ppsRecoverDeadline) {
+            ppsStop(s, PadPpsCmdErr);
+            return true;
+        }
+        s->fastPollNeeded = true;
+        s->fastPollMs = 100u;
+        return true;
+
+    case PadPpsPrepareSc: {
+        if (!at5) {
+            ppsStop(s, PadPpsPort);
+            return true;
+        }
+        if (!s->ppsPrepCmdsSent) {
+            // Keep PM8550B buck ACTIVE at 500 mA (ICL=0 trips SC8547A PPS start interlock on real silicon!).
+            // Never write FCC=6A to PM8550B (31:10=6000000 fails with rc=514 on SM8650 ADSP);
+            // only restore stock 2.2A normal FCC if bypass mode had previously zeroed it.
+            enqueueSetCmd(s, kUsbSet, kUsbPropIcl, 500000u);
+            const uint32_t wantFvMv = opd2404_charge_float_mv(tempDeciC);
+            enqueueSetCmd(s, kBatterySet, kBattPropFv, wantFvMv * 1000u);
+            if (s->bypassActive || (s->fccInitialized && c.appliedFccUa == 0u)) {
+                enqueueSetCmd(s, kBatterySet, kBattPropFcc, 2200000u);
+                c.appliedFccUa = 2200000u;
+                c.targetFccUa = 2200000u;
+                s->bypassActive = false;
+            }
+            if (valid(ChargerEnabled) && v[ChargerEnabled] == 0) {
+                enqueueSetCmd(s, kBatterySet, kBattPropChgEnable, 1u);
+            }
+            c.targetIclUa = 500000u;
+            s->ppsPrepCmdsSent = true;
+            s->fastPollNeeded = true;
+            s->fastPollMs = 60u;
+            return true;
+        }
+        uint8_t step = 0;
+        if (!opd2404_pps_prepare(generation, s->ppsLegs, &step)) {
+            s->ppsLastScStep = step;
+            ppsStop(s, PadPpsScPrep);
+            return true;
+        }
+        s->ppsLastScStep = step;
+        const uint32_t initTarget = padPpsComputeTargetMa(&s->ppsApdo, soc, tempDeciC, cellMv,
+                                                          buckMa, kPadPpsEntryMv, &s->ppsSessionCeilingMa);
+        if (initTarget < kPadPpsMinTargetMa) {
+            ppsStop(s, PadPpsLimitDone);
+            return true;
+        }
+        c.ppsTargetMa = initTarget;
+        if (!ppsQueueRequest(s, kPadPpsEntryMv, kPadPpsEntryMa)) {
+            ppsStop(s, PadPpsCmdErr);
+            return true;
+        }
+        ppsSetPhase(s, PadPpsPreRamp);
+        s->fastPollNeeded = true;
+        s->fastPollMs = 100u;
+        return true;
+    }
+
+    case PadPpsPreRamp: {
+        uint8_t scFault = PadPpsOk;
+        if (!opd2404_pps_sample(0, s->ppsLegs, &scFault)) {
+            ppsStop(s, scFault ? scFault : uint8_t(PadPpsScPrep));
+            return true;
+        }
+        bool reached = false;
+        const uint32_t nextMv = padPpsRampNextMv(&s->ppsApdo, c.ppsRequestedMv, s->ppsLegs[0].vbat, &reached);
+        if (nextMv != c.ppsRequestedMv) {
+            if (!ppsQueueRequest(s, nextMv, kPadPpsEntryMa)) {
+                ppsStop(s, PadPpsCmdErr);
+                return true;
+            }
+        }
+        if (reached) {
+            ppsSetPhase(s, PadPpsCenter);
+            s->ppsCenterSteps = 0;
+        }
+        s->fastPollNeeded = true;
+        s->fastPollMs = 100u;
+        return true;
+    }
+
+    case PadPpsCenter: {
+        uint8_t scFault = PadPpsOk;
+        if (!opd2404_pps_sample(0, s->ppsLegs, &scFault)) {
+            ppsStop(s, scFault ? scFault : uint8_t(PadPpsScPrep));
+            return true;
+        }
+        uint32_t nextMv = c.ppsRequestedMv;
+        const int rc = padPpsCenterStep(&s->ppsApdo, c.ppsRequestedMv, s->ppsLegs[0].vbus, s->ppsLegs[0].vbat, &nextMv);
+        if (rc == 0) {
+            ppsSetPhase(s, PadPpsStartMaster);
+            s->fastPollNeeded = true;
+            s->fastPollMs = 60u;
+            return true;
+        }
+        if (rc < 0 || ++s->ppsCenterSteps > kPadPpsCenterMaxSteps) {
+            ppsStop(s, PadPpsCenterTimeout);
+            return true;
+        }
+        if (!ppsQueueRequest(s, nextMv, kPadPpsEntryMa)) {
+            ppsStop(s, PadPpsCmdErr);
+            return true;
+        }
+        s->fastPollNeeded = true;
+        s->fastPollMs = 100u;
+        return true;
+    }
+
+    case PadPpsStartMaster: {
+        if (!opd2404_pps_enable_master()) {
+            ppsStop(s, PadPpsMasterStart);
+            return true;
+        }
+        if (!ppsQueueRequest(s, c.ppsRequestedMv + 40u, kPadPpsEntryMa)) {
+            ppsStop(s, PadPpsCmdErr);
+            return true;
+        }
+        ppsSetPhase(s, PadPpsStartSlave);
+        s->fastPollNeeded = true;
+        s->fastPollMs = 100u;
+        return true;
+    }
+
+    case PadPpsStartSlave: {
+        uint8_t scFault = PadPpsOk;
+        if (!opd2404_pps_sample(buckMw, s->ppsLegs, &scFault)) {
+            ppsStop(s, scFault ? scFault : uint8_t(PadPpsMasterStart));
+            return true;
+        }
+        if (s->ppsLegs[1].vbus + 50u < 2u * s->ppsLegs[0].vbat || s->ppsLegs[1].vbus > kPadPpsChipVbusMaxMv) {
+            ppsStop(s, PadPpsSlaveStart);
+            return true;
+        }
+        if (!opd2404_pps_enable_slave()) {
+            ppsStop(s, PadPpsSlaveStart);
+            return true;
+        }
+        const uint32_t runMa = padPpsQuantizeMa(&s->ppsApdo, padPpsMinU32(kPadPpsReqMaxMa, s->ppsApdo.maxMa));
+        if (!ppsQueueRequest(s, c.ppsRequestedMv + 40u, runMa)) {
+            ppsStop(s, PadPpsCmdErr);
+            return true;
+        }
+        s->ppsStartedAt = now;
+        s->ppsLastMonitorAt = now;
+        ppsSetPhase(s, PadPpsAcquire);
+        publishPpsActive();
+        s->fastPollNeeded = true;
+        s->fastPollMs = 200u;
+        return true;
+    }
+
+    case PadPpsAcquire:
+    case PadPpsHold: {
+        uint8_t scFault = PadPpsOk;
+        if (!opd2404_pps_sample(buckMw, s->ppsLegs, &scFault)) {
+            ppsStop(s, scFault ? scFault : uint8_t(PadPpsOutputOvp));
+            return true;
+        }
+        const uint32_t targetMa = padPpsComputeTargetMa(&s->ppsApdo, soc, tempDeciC, cellMv,
+                                                        buckMa, c.ppsRequestedMv, &s->ppsSessionCeilingMa);
+        c.ppsTargetMa = targetMa;
+
+        uint64_t elapsedNs = 0, monNs = 0;
+        if (s->ppsStartedAt && now > s->ppsStartedAt) absolutetime_to_nanoseconds(now - s->ppsStartedAt, &elapsedNs);
+        if (s->ppsLastMonitorAt && now > s->ppsLastMonitorAt) absolutetime_to_nanoseconds(now - s->ppsLastMonitorAt, &monNs);
+        const bool checkFullNow = monNs >= 2000000000ULL;
+        if (checkFullNow) s->ppsLastMonitorAt = now;
+
+        PadPpsRegInput in{};
+        in.curReqMv = c.ppsRequestedMv;
+        in.curReqMa = c.ppsRequestedMa;
+        in.targetMa = targetMa;
+        in.cellMv = cellMv;
+        in.battCurrentUa = v[Current];
+        in.socPct = soc;
+        in.tempDeciC = tempDeciC;
+        in.pastInputGrace = elapsedNs >= uint64_t(kPadPpsInputLossGraceMs) * 1000000ULL;
+        in.checkFullNow = checkFullNow;
+        in.leg[0] = s->ppsLegs[0];
+        in.leg[1] = s->ppsLegs[1];
+
+        const PadPpsRegOutput reg = padPpsRegulateStep(&s->ppsApdo, &in, &s->ppsReg);
+        c.ppsPathDropMv = reg.pathDropMv;
+        if (reg.action == PadPpsRegStop) {
+            ppsStop(s, uint8_t(reg.fault));
+            return true;
+        }
+        if (c.ppsPhase == PadPpsAcquire &&
+            (s->ppsLegs[0].ibus + s->ppsLegs[1].ibus + 300u >= targetMa || s->ppsReg.acquireSteps >= kPadPpsAcquireMaxSteps)) {
+            ppsSetPhase(s, PadPpsHold);
+        }
+        const bool needKeepalive = s->ppsKeepaliveAt && now >= s->ppsKeepaliveAt;
+        if (reg.action == PadPpsRegAdjust || needKeepalive) {
+            if (!ppsQueueRequest(s, reg.nextReqMv, reg.nextReqMa)) {
+                ppsStop(s, PadPpsCmdErr);
+                return true;
+            }
+        }
+        publishPpsActive();
+        s->fastPollNeeded = true;
+        s->fastPollMs = 420u;
+        return true;
+    }
+
+    default:
+        ppsStop(s, PadPpsPort);
+        return true;
+    }
+}
+
 void state(void *ctx, QcomGlinkChannel *, int up) {
     auto *s = static_cast<Session *>(ctx);
     s->waiting = false; s->cursor = -2; s->gaugeResult = -1; s->changed = true; s->reading = {};
     if (s->pumpAttempt || s->pumpIcl) pumpStop(s);
+    if (s->ppsAttempt || s->ppsRecovering) ppsStop(s, PadPpsPort);
+    ppsResetSession(s);
     s->useLegacyCycles = false;
     s->gauge = {};
     s->cmdHead = s->cmdTail = 0;
@@ -1372,6 +2013,10 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
                 if (!&qcom_ucsi_connection || !qcom_ucsi_connection(&gen,&status) ||
                     gen != s->pumpGeneration || !padWallSink(status)) pumpStop(s);
             }
+            if (s->ppsAttempt) {
+                if (!&qcom_ucsi_connection || !qcom_ucsi_connection(&gen,&status) ||
+                    gen != s->ppsGeneration || !padPpsWallSink(status)) ppsStop(s, PadPpsPort);
+            }
         }
         return;
     }
@@ -1379,6 +2024,7 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
         const uint32_t op = header[2] & 0xffu;
         const uint16_t svid = static_cast<uint16_t>(header[2] >> 16);
         if (s->pumpAttempt && (op == 0x16u || op == 0x13u)) pumpStop(s);
+        if (s->ppsAttempt && (op == 0x16u || op == 0x13u)) ppsStop(s, PadPpsPort);
         s->altmodeLastOp = header[2];
         if (op == 0x15u) { // USBC_CMD_WRITE_REQ response (ALTMODE_PAN_EN / ALTMODE_PAN_ACK)
             ++s->altmodeAckRxCount;
@@ -1438,9 +2084,14 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
         uint32_t notifyGen = 0, notifySt = 0;
         const bool keepSink = &qcom_ucsi_connection && qcom_ucsi_connection(&notifyGen, &notifySt) &&
             notifyGen == s->pumpGeneration && padWallSink(notifySt);
+        const bool keepPpsSink = &qcom_ucsi_connection && qcom_ucsi_connection(&notifyGen, &notifySt) &&
+            notifyGen == s->ppsGeneration && padPpsWallSink(notifySt);
         if (s->pumpAttempt && (notif == kBcOtgEnable ||
             (!keepSink && (notif == kBcTypecStateChange || notif == kBcPluginIrq || notif == kBcCidDetect))))
             pumpStop(s);
+        if (s->ppsAttempt && (notif == kBcOtgEnable ||
+            (!keepPpsSink && (notif == kBcTypecStateChange || notif == kBcPluginIrq || notif == kBcCidDetect))))
+            ppsStop(s, PadPpsPort);
         if (notif == kBcOtgEnable || notif == kBcOtgDisable) {
             s->otgOnline = notif == kBcOtgEnable;
             ++s->otgNotifyCount;
@@ -1459,13 +2110,20 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
         if (notif == kBcCidDetect) {
             ++s->cidNotifyCount;
             s->changed = true;
-            if (!keepSink && !s->pumpAttempt && !s->recovering) s->otgRearmPending = true;
+            if (!keepSink && !keepPpsSink && !s->pumpAttempt && !s->recovering && !s->ppsAttempt && !s->ppsRecovering)
+                s->otgRearmPending = true;
             return;
         }
         if (notif == kBcTypecStateChange || notif == kBcPluginIrq) {
             s->changed = true;
             return;
         }
+        s->changed = true;
+        return;
+    }
+    if (s->ppsPdoWaiting && header[1] == 1 && header[2] == kPadPpsPdoOpcode) {
+        s->ppsPdoWaiting = false;
+        ppsOnPdoReply(s, data, bytes);
         s->changed = true;
         return;
     }
@@ -1477,10 +2135,16 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
                 const bool ok = (msg[5] == 0);
                 s->chg.lastSetRc = static_cast<int32_t>(msg[5]);
                 pumpAck(s, ok);
+                ppsAck(s, ok);
                 otgAck(s, ok);
                 chargeSetAck(s, ok);
                 if (ok) ++s->chg.cmdOk;
-                else ++s->chg.cmdErr;
+                else {
+                    ++s->chg.cmdErr;
+                    s->chg.ppsLastErrOp = s->activeCmd.op;
+                    s->chg.ppsLastErrId = s->activeCmd.id;
+                    s->chg.ppsLastErrRc = s->chg.lastSetRc;
+                }
                 s->cmdWaiting = false;
                 return;
             }
@@ -1490,10 +2154,16 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
             const bool ok = (msg[3] == 0);
             s->chg.lastSetRc = static_cast<int32_t>(msg[3]);
             pumpAck(s, ok);
+            ppsAck(s, ok);
             otgAck(s, ok);
             chargeSetAck(s, ok);
             if (ok) ++s->chg.cmdOk;
-            else ++s->chg.cmdErr;
+            else {
+                ++s->chg.cmdErr;
+                s->chg.ppsLastErrOp = s->activeCmd.op;
+                s->chg.ppsLastErrId = s->activeCmd.id;
+                s->chg.ppsLastErrRc = s->chg.lastSetRc;
+            }
             s->cmdWaiting = false;
             return;
         }
@@ -1744,7 +2414,7 @@ int run(Session *s) {
             return -9;
         }
         const uint64_t now = mach_absolute_time();
-        if (s->changed && (now >= earliestChangePoll || s->pumpAttempt || s->recovering || s->prepareSleep)) {
+        if (s->changed && (now >= earliestChangePoll || s->pumpAttempt || s->recovering || s->ppsAttempt || s->ppsRecovering || s->prepareSleep)) {
             s->changed = false;
             nextPoll = 0;
         }
@@ -1808,7 +2478,18 @@ int run(Session *s) {
                 const bool altmode = ((st >> 22) & 1u) != 0u;
                 const uint32_t partner = (st >> 29) & 7u;
                 const bool dpActive = (&opd2404_dp_is_active && opd2404_dp_is_active());
-                if (!connected || opmode != 3u || altmode || partner != 1u || dpActive) {
+                const bool ppsWallOrPending = s->ppsWallBrick || s->ppsAttempt || s->ppsRecovering ||
+                    s->ppsRetryAt || s->pumpAttempt || s->recovering ||
+                    (__atomic_load_n(&fastchgEnabled, __ATOMIC_ACQUIRE) != 0 &&
+                     __atomic_load_n(&ppsEnabled, __ATOMIC_ACQUIRE) != 0 &&
+                     !s->ppsFailed && !s->ppsUnsupported &&
+                     (((!s->classifyUntil || now < s->classifyUntil) &&
+                       (!(s->reading.valid & (1u << AdapterType)) || s->reading.value[AdapterType] != 17)) ||
+                      ((s->reading.valid & (1u << AdapterType)) &&
+                       (s->reading.value[AdapterType] == 6 ||
+                        s->reading.value[AdapterType] == 7 ||
+                        s->reading.value[AdapterType] == 8))));
+                if (!connected || opmode != 3u || altmode || partner != 1u || dpActive || ppsWallOrPending) {
                     s->dpUorArmed = false;
                     s->dpUorRetries = 0;
                 } else if (gen != s->dpUorSentGen) {
@@ -1842,11 +2523,24 @@ int run(Session *s) {
                 }
             }
         }
-        if (channel->up && !s->waiting && (s->cmdWaiting || s->cmdHead != s->cmdTail)) {
+        if (channel->up && !s->waiting && !s->cmdWaiting && (s->ppsPdoWaiting || s->ppsPdoQueryPending)) {
+            if (s->ppsPdoWaiting && now >= s->ppsPdoDeadline) {
+                s->ppsPdoWaiting = false;
+                ppsOnPdoReply(s, nullptr, 0);
+            } else if (!s->ppsPdoWaiting && s->ppsPdoQueryPending) {
+                const uint32_t pdoReq[4] = {kOwner, 1u, kPadPpsPdoOpcode, kPadPpsPdoPayloadBytes};
+                if (qcom_glink_send(&s->link, channel, pdoReq, sizeof(pdoReq)) == QcomGlinkOk) {
+                    s->ppsPdoQueryPending = false;
+                    s->ppsPdoWaiting = true;
+                    clock_interval_to_deadline(800, kMillisecondScale, &s->ppsPdoDeadline);
+                }
+            }
+        } else if (channel->up && !s->waiting && !s->ppsPdoWaiting && (s->cmdWaiting || s->cmdHead != s->cmdTail)) {
             if (s->cmdWaiting && now >= s->cmdDeadline) {
                 s->cmdWaiting = false;
                 ++s->chg.cmdTimeout;
                 pumpAck(s,false);
+                ppsAck(s,false);
                 otgAck(s,false);
                 chargeSetAck(s,false);
             }
@@ -1862,7 +2556,9 @@ int run(Session *s) {
                     ((!cmd.value && !s->pumpAttempt) ||
                      (cmd.value != 0xffffffffu && cmd.value > 500000 && supplying))) ||
                     (cmd.op == kBatterySet && (cmd.id == kBattPropPdConfig || cmd.id == kBattPropQcConfig) &&
-                     cmd.value != 5000 && (supplying || s->pumpAttempt || s->prepareSleep || s->recovering || s->retryAt));
+                     cmd.value != 5000 && (supplying || s->pumpAttempt || s->ppsAttempt || s->prepareSleep || s->recovering || s->ppsRecovering || s->retryAt || s->ppsRetryAt)) ||
+                    (cmd.op == kUsbSet && (cmd.id == kPadUsbPropPpsVolt || cmd.id == kPadUsbPropPpsCurr) &&
+                     (supplying || !s->ppsAttempt || s->prepareSleep));
                 const bool failedRole = cmd.op == kUsbSet && s->otgConfigFailed &&
                     (cmd.id == kUsbPropOtgSwitch || cmd.id == kUsbPropTypecMode);
                 if (staleBoost || staleCharge || failedRole) {
@@ -1913,18 +2609,22 @@ int run(Session *s) {
                 const bool rawUnplugged = ((s->reading.valid & (1u << CidStatus)) == 0 || s->reading.value[CidStatus] == 0) &&
                                           ((s->reading.valid & (1u << TypecCcOrientation)) == 0 || s->reading.value[TypecCcOrientation] == 0);
                 if (!rawUnplugged && s->otgApplied == 1 &&
-                    (s->pumpAttempt || s->recovering || (s->pumpCooldownUntil && now < s->pumpCooldownUntil))) {
+                    (s->pumpAttempt || s->recovering || s->ppsAttempt || s->ppsRecovering ||
+                     (s->pumpCooldownUntil && now < s->pumpCooldownUntil))) {
                     s->otgRearmPending = false;
                 }
                 const bool needBoost = otgControl(s,s->reading,wantOtg,valid,generation,status,
                                                   valid || elapsed >= 1500000000ULL,now);
-                if (!pumpControl(s,s->reading,needBoost) && !needBoost)
+                if (!ppsControl(s,s->reading,needBoost) && !pumpControl(s,s->reading,needBoost) && !needBoost)
                     evaluateFastCharge(s, s->reading);
                 const bool pumpHosted = !needBoost && (s->pumpAttempt || (s->pumpIcl && s->recovering)) &&
                     valid && padWallSink(status) && (!s->pumpGeneration || generation == s->pumpGeneration) &&
                     usbUv >= 4000000 && usbUv <= 11500000;
-                const bool online = rawOnline || pumpHosted;
-                if (qcom_dwc3_vbus && ((s->reading.valid & (1u << Online)) || pumpHosted))
+                const bool ppsHosted = !needBoost && (s->ppsAttempt || s->ppsRecovering) &&
+                    valid && padPpsWallSink(status) && (!s->ppsGeneration || generation == s->ppsGeneration) &&
+                    usbUv >= 4000000 && usbUv <= 10800000;
+                const bool online = rawOnline || pumpHosted || ppsHosted;
+                if (qcom_dwc3_vbus && ((s->reading.valid & (1u << Online)) || pumpHosted || ppsHosted))
                     qcom_dwc3_vbus(online && !needBoost);
                 if (!online && !needBoost && now < s->nextOtgRearm) {
                     s->fastPollNeeded = true;
@@ -1941,10 +2641,10 @@ int run(Session *s) {
                 // 保存原始端口读数用于诊断，不能把本机升压当成外部电源，同时在主充主动挂起直充期间保持逻辑供电在线。
                 auto battery = s->reading;
                 if (needBoost) battery.value[Online] = 0;
-                else if (pumpHosted) {
+                else if (pumpHosted || ppsHosted) {
                     battery.value[Online] = 1;
                     battery.valid |= 1u << Online;
-                    if (s->chg.mode == PadModeSupervooc &&
+                    if ((s->chg.mode == PadModeSupervooc || s->chg.ppsActive) &&
                         (((battery.valid & (1u << Current)) && battery.value[Current] < 0) || s->chg.pumpIbusMa >= 500) &&
                         battery.value[Status] != 4) {
                         battery.value[Status] = 1;
@@ -1980,14 +2680,14 @@ int run(Session *s) {
                 const uint32_t effectivePollMs =
                     (s->pumpAttempt && s->chg.mode != PadModeSupervooc) ? 4u : pollMs;
                 lastStaticReading = s->reading;
-                if (s->pumpAttempt) ++pumpCompactCycle;
+                if (s->pumpAttempt || s->ppsAttempt) ++pumpCompactCycle;
                 else pumpCompactCycle = 0;
                 s->reading = {}; s->cursor = 0;
                 clock_interval_to_deadline(effectivePollMs, kMillisecondScale, &nextPoll);
                 clock_interval_to_deadline(250, kMillisecondScale, &earliestChangePoll);
             } else if (!s->waiting) {
                 if (s->cursor == 0) s->pollStart = now;
-                if (s->pumpAttempt && (pumpCompactCycle & 15u) != 0u &&
+                if ((s->pumpAttempt || s->ppsAttempt) && (pumpCompactCycle & 7u) != 0u &&
                     (s->cursor == Full || s->cursor == DesignCapacity || s->cursor == Charge ||
                      s->cursor == Health || s->cursor == ChargeType || s->cursor == CycleCount) &&
                     (lastStaticReading.valid & (1u << s->cursor)) != 0u) {
@@ -2052,10 +2752,10 @@ int run(Session *s) {
         const bool fastRpc = __atomic_load_n(&fastrpcActive, __ATOMIC_ACQUIRE) != 0;
         const bool fastQrtr = __atomic_load_n(&qrtrActive, __ATOMIC_ACQUIRE) != 0;
         const bool fastUcsi = channel->up && (s->ucsiTxLen != 0 || (qcom_ucsi_polling && qcom_ucsi_polling()));
-        const bool fastCmd = channel->up && (s->cmdWaiting || s->cmdHead != s->cmdTail);
+        const bool fastCmd = channel->up && (s->cmdWaiting || s->cmdHead != s->cmdTail || s->ppsPdoWaiting || s->ppsPdoQueryPending);
         IOSleep((pumpHandshake || pumpCollecting) ? 1 :
-                ((fastAudio || fastRpc || s->recovering || s->prepareSleep) ? 2 :
-                 (fastQrtr || (channel->up && now >= nextPoll) || fastUcsi || fastCmd || s->pumpAttempt ? 10 : 200)));
+                ((fastAudio || fastRpc || s->recovering || s->ppsRecovering || s->prepareSleep) ? 2 :
+                 (fastQrtr || (channel->up && now >= nextPoll) || fastUcsi || fastCmd || s->pumpAttempt || s->ppsAttempt ? 10 : 200)));
     }
 }
 
@@ -2211,6 +2911,7 @@ void worker(void *, wait_result_t) {
     }
     phase(session ? run(session) : -10);
     (void)opd2404_svooc_update(nullptr,nullptr);
+    (void)opd2404_pps_stop(PadPpsPort);
     if (session) {
         if (session->fastrpcBuffers) IODelete(session->fastrpcBuffers, uint8_t, fastrpcBufferBytes);
         if (session->qrtrBuffers) IODelete(session->qrtrBuffers, uint8_t, qrtrBufferBytes);
@@ -2227,6 +2928,10 @@ extern "C" void opd2404_charger_start() {
     unsigned fastchgArg = 1;
     if (PE_parse_boot_argn("opd2404-fastchg", &fastchgArg, sizeof(fastchgArg))) {
         __atomic_store_n(&fastchgEnabled, fastchgArg != 0 ? 1 : 0, __ATOMIC_RELEASE);
+    }
+    unsigned ppsArg = 1;
+    if (PE_parse_boot_argn("opd2404-pps", &ppsArg, sizeof(ppsArg))) {
+        __atomic_store_n(&ppsEnabled, ppsArg != 0 ? 1 : 0, __ATOMIC_RELEASE);
     }
     unsigned heatOffArg = 1;
     if (PE_parse_boot_argn("opd2404-heat-off", &heatOffArg, sizeof(heatOffArg))) {
@@ -2265,12 +2970,43 @@ extern "C" int opd2404_fastchg_set_enable(int enable) {
     if (glinkLock) {
         IOLockLock(glinkLock);
         if (activeSession) {
-            if (!enable && activeSession->pumpAttempt) pumpStop(activeSession);
-            else if (enable && !activeSession->pumpAttempt) {
-                activeSession->pumpFailed = false;
-                activeSession->pumpResetFailures = 0;
-                activeSession->pumpCooldownUntil = 0;
-                (void)opd2404_svooc_stopped(true);
+            if (!enable) {
+                if (activeSession->pumpAttempt) pumpStop(activeSession);
+                if (activeSession->ppsAttempt) ppsStop(activeSession, PadPpsLimitDone);
+            } else {
+                if (!activeSession->pumpAttempt) {
+                    activeSession->pumpFailed = false;
+                    activeSession->pumpResetFailures = 0;
+                    activeSession->pumpCooldownUntil = 0;
+                    (void)opd2404_svooc_stopped(true);
+                }
+                if (!activeSession->ppsAttempt && !activeSession->ppsRecovering) {
+                    activeSession->ppsFailed = false;
+                    activeSession->ppsUnsupported = false;
+                    activeSession->chg.ppsRetries = 0;
+                }
+            }
+            activeSession->changed = true;
+        }
+        IOLockUnlock(glinkLock);
+    }
+    return 0;
+}
+
+extern "C" int opd2404_pps_get_enable(void) {
+    return __atomic_load_n(&ppsEnabled, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int opd2404_pps_set_enable(int enable) {
+    __atomic_store_n(&ppsEnabled, enable != 0 ? 1 : 0, __ATOMIC_RELEASE);
+    if (glinkLock) {
+        IOLockLock(glinkLock);
+        if (activeSession) {
+            if (!enable && activeSession->ppsAttempt) ppsStop(activeSession, PadPpsLimitDone);
+            else if (enable && !activeSession->ppsAttempt && !activeSession->ppsRecovering) {
+                activeSession->ppsFailed = false;
+                activeSession->ppsUnsupported = false;
+                activeSession->chg.ppsRetries = 0;
             }
             activeSession->changed = true;
         }
@@ -2310,6 +3046,7 @@ extern "C" unsigned opd2404_pmic_report(char *out, size_t room) {
         "batt_cycles=%d cc_source=%s gauge_left=%d gauge_full=%d gauge_health=%d charger_cycle=%d "
         "cmd=%u/%u/%u/%u last=%x:%u=%u(rc=%d) "
         "vooc(phase=%u/%s,fault=%u/%s,retries=%u,mw=%u) "
+        "pps(ph=%u/%s,flt=%u/%s,hw=%u,lflt=%u,gate=0x%02x,ucsi=%u:0x%x,pdo=%u/%u:0x%x,pos=%u,apdo=%u/%u,req=%u/%u,tgt=%u,legs=%u+%u,drop=%u,try=%u,lerr=%x:%u=%d) "
         "otg(en=%u,on=%u,boost=%u/%u,request=%u,fault=%u,cid=%d,tc=%d,cc=%d,ntf=%u/%u,lastn=0x%x,rearm=%u) "
         "alt(en=%u,ack=%u,rc=%d,rx=%u,atx=%u,oth=%u,op=0x%x,uor=%u)\n",
         stage, t.up, t.rx, t.tx, t.cycles, t.reading.valid, v[Online], v[Status], v[Capacity],
@@ -2323,6 +3060,12 @@ extern "C" unsigned opd2404_pmic_report(char *out, size_t room) {
         c.cmdSent, c.cmdOk, c.cmdErr, c.cmdTimeout, c.lastSetOp, c.lastSetId,
         c.lastSetVal, c.lastSetRc, c.voocPhase, padVoocPhaseName(c.voocPhase),
         c.voocFault, padVoocFaultName(c.voocFault), c.voocRetries, c.pumpPowerMw,
+        unsigned(c.ppsPhase), padPpsPhaseName(c.ppsPhase), unsigned(c.ppsFault), padPpsFaultName(c.ppsFault),
+        unsigned(c.ppsHighWaterPhase), unsigned(c.ppsLastFault), unsigned(c.ppsGate),
+        c.ppsUcsiGen, c.ppsUcsiStatus, unsigned(c.ppsPdoBytes), unsigned(c.ppsPdoCount), c.ppsRawApdo,
+        unsigned(c.ppsPdoPos), c.ppsApdoMaxMv, c.ppsApdoMaxMa, c.ppsRequestedMv, c.ppsRequestedMa,
+        c.ppsTargetMa, c.ppsLegMa[0], c.ppsLegMa[1], c.ppsPathDropMv, unsigned(c.ppsRetries),
+        c.ppsLastErrOp, c.ppsLastErrId, c.ppsLastErrRc,
         t.otgEnabled, t.otgOnline, t.vbusBoostOn, t.vbusBoostCmdCount, c.otgRequested, c.otgFault, v[CidStatus], v[TypecMode],
         v[TypecCcOrientation], t.otgNotifyCount, t.cidNotifyCount, t.lastNotifyCode, t.otgRearmCount,
         t.altmodeEnTxCount, t.altmodeAckRxCount, t.altmodeLastAckRc, t.altmodeRxCount,
@@ -2372,6 +3115,8 @@ extern "C" bool opd2404_glink_system_sleep(bool sleep) {
     s->sleepSafe = false;
     if (s->pumpAttempt || s->pumpIcl) pumpStop(s);
     else (void)opd2404_svooc_update(nullptr,nullptr);
+    if (s->ppsAttempt) ppsStop(s, PadPpsPort);
+    else (void)opd2404_pps_stop(PadPpsPort);
     s->changed = true;
     // Allow the GLINK worker to drain its own commands and confirm the bus.
     for (unsigned i = 0; i < 300 && activeSession == s && !s->sleepSafe; ++i) {

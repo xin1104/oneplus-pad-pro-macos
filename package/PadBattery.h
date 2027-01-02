@@ -102,6 +102,13 @@ struct PadChargerState {
     uint32_t voocPhase, voocFault, voocCode, voocModel, voocRetries;
     bool voocIdentified;
     uint32_t otgRequested, otgConfirmed, otgFault;
+    uint8_t ppsActive, ppsPhase, ppsFault, ppsPdoPos, ppsRetries;
+    uint32_t ppsRequestedMv, ppsRequestedMa, ppsApdoMaxMv, ppsApdoMaxMa, ppsTargetMa, ppsPathDropMv;
+    uint32_t ppsLegMa[2];
+    uint8_t ppsHighWaterPhase, ppsLastFault, ppsGate, ppsPdoCount, ppsPending;
+    uint16_t ppsPdoBytes;
+    uint32_t ppsRawApdo, ppsUcsiGen, ppsUcsiStatus, ppsLastErrOp, ppsLastErrId;
+    int32_t ppsLastErrRc;
 };
 extern "C" bool opd2404_battery_update(const PadBatteryReading *);
 extern "C" bool opd2404_charger_state(PadChargerState *);

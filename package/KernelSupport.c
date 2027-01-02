@@ -162,6 +162,8 @@ extern int opd2404_fastchg_get_enable(void) __attribute__((weak_import));
 extern uint64_t opd2404_cpu_id_regs[8][12] __attribute__((weak_import));
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern int opd2404_fastchg_set_enable(int) __attribute__((weak_import));
+extern int opd2404_pps_get_enable(void) __attribute__((weak_import));
+extern int opd2404_pps_set_enable(int) __attribute__((weak_import));
 extern int opd2404_gpu_fault_reset(int) __attribute__((weak_import));
 extern volatile int opd2404_ufs_zerocopy_enable __attribute__((weak_import));
 extern volatile int opd2404_ufs_coherent_enable __attribute__((weak_import));
@@ -838,7 +840,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_dp_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 static int
 pad_charger_status SYSCTL_HANDLER_ARGS
 {
-    char text[1536];
+    char text[2048];
     if (!opd2404_pmic_report || !opd2404_pmic_report(text, sizeof(text))) {
         strlcpy(text, "pending\n", sizeof(text));
     }
@@ -865,6 +867,25 @@ pad_fastchg_enable SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_fastchg_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_fastchg_enable, "I", "OPD2404 macOS PD/QC fast charging control (0=5V standard, 1=enabled)");
+
+static int
+pad_pps_enable SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_pps_get_enable || !opd2404_pps_set_enable) {
+        return ENODEV;
+    }
+    int enabled = opd2404_pps_get_enable();
+    int error = sysctl_handle_int(oidp, &enabled, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    return opd2404_pps_set_enable(enabled);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_pps_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_pps_enable, "I", "OPD2404 USB-PD PPS dual-SC8547A fast charging control (0=disabled, 1=enabled)");
 
 static int
 pad_thermal_status SYSCTL_HANDLER_ARGS

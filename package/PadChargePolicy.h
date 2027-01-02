@@ -27,6 +27,7 @@ enum PadChargeProtocol {
     PAD_CHARGE_PROTO_QC9V     = 8,
     PAD_CHARGE_PROTO_SVOOC_CP = 9,
     PAD_CHARGE_PROTO_VOOC     = 10,
+    PAD_CHARGE_PROTO_PPS_CP   = 11,
 };
 
 enum PadChargeThermalTier {
@@ -178,6 +179,7 @@ static inline const char *opd2404_charge_protocol_name(uint8_t proto) {
     case PAD_CHARGE_PROTO_QC9V:     return "qc9v";
     case PAD_CHARGE_PROTO_SVOOC_CP: return "svooc-cp";
     case PAD_CHARGE_PROTO_VOOC:     return "vooc";
+    case PAD_CHARGE_PROTO_PPS_CP:   return "pps-cp";
     default:                        return "battery";
     }
 }
@@ -207,7 +209,8 @@ static inline PadChargePolicyDecision opd2404_charge_policy_evaluate(
 
     bool hv_proto = (protocol == PAD_CHARGE_PROTO_PD9V ||
                      protocol == PAD_CHARGE_PROTO_QC9V ||
-                     protocol == PAD_CHARGE_PROTO_SVOOC_CP);
+                     protocol == PAD_CHARGE_PROTO_SVOOC_CP ||
+                     protocol == PAD_CHARGE_PROTO_PPS_CP);
     d.allow_charging = true;
     d.allow_charge_pump = dual_cp_ready && cp_ok && hv_proto;
     if (!d.allow_charge_pump && max_ma > 3000u) {

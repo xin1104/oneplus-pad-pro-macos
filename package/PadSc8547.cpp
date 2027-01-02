@@ -13,6 +13,7 @@
 #include "PadChargePolicy.h"
 #include "PadBattery.h"
 #include "PadSvoocProto.h"
+#include "PadPps.h"
 #include "PadWcdUsbss.h"
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -104,6 +105,26 @@ struct Sc8547State {
     uint32_t lastSessionPeakMw = 0;
     int lastSocPct = -1;
     int lastTempDeciC = 250;
+    struct PpsScState {
+        bool active = false;
+        bool masterOn = false;
+        bool slaveOn = false;
+        bool ucpArmed[2] = {};
+        uint8_t armStep = 0;
+        uint8_t restarts = 0;
+        uint8_t slaveRestarts = 0;
+        uint8_t lastReason = 0;
+        uint8_t highWaterPhase = 0;
+        uint8_t lastR06[2] = {};
+        uint8_t lastR0f[2] = {};
+        uint32_t generation = 0;
+        uint32_t polls = 0;
+        uint32_t maxPowerMw = 0;
+        uint32_t maxLegMa[2] = {};
+        uint32_t maxPathDropMv = 0;
+        IOPMDriverAssertionID assertion = 0;
+        PadPumpAdc leg[2] = {};
+    } pps;
 };
 
 Sc8547State gSc;
@@ -844,7 +865,7 @@ extern "C" bool opd2404_sc8547_set_pdqc_config(void)
     if (!gSc.lock && !opd2404_sc8547_init()) return false;
     IOLockLock(gSc.lock);
     if (!gSc.initialized) initLocked();
-    const bool ok = gSc.ready && !gSc.session && !gSc.stopFailed && applyPdqcLocked();
+    const bool ok = gSc.ready && !gSc.session && !gSc.pps.active && !gSc.stopFailed && applyPdqcLocked();
     IOLockUnlock(gSc.lock);
     return ok;
 }
@@ -860,12 +881,14 @@ extern "C" bool opd2404_sc8547_eval_policy(int socPct, int tempDeciC, uint8_t pr
     const bool dualCpReady = gSc.ready && gSc.present[0] && gSc.present[1];
     gSc.lastSocPct = socPct;
     gSc.lastTempDeciC = tempDeciC;
+    const bool ppsRunning = (protocol == PAD_CHARGE_PROTO_PPS_CP);
+    const bool cpRunning = gSc.pumps || ppsRunning;
     gSc.activeProtocol = gSc.pumps ? uint8_t(PAD_CHARGE_PROTO_SVOOC_CP) : protocol;
     gSc.lastPolicy = opd2404_charge_policy_evaluate(
         &gSc.limitState, socPct, limitPct, tempDeciC, gSc.activeProtocol, vbusMv, dualCpReady);
     const uint32_t curPowerMw = static_cast<uint32_t>((static_cast<uint64_t>(vbusMv) * ibusMa) / 1000ULL);
-    if (!gSc.pumps) gSc.activePowerMw = curPowerMw;
-    if (!gSc.pumps && curPowerMw > gSc.activeSessionPeakMw) {
+    if (!cpRunning) gSc.activePowerMw = curPowerMw;
+    if (!cpRunning && curPowerMw > gSc.activeSessionPeakMw) {
         gSc.activeSessionPeakMw = curPowerMw;
     }
     gSc.peakPowerMw = gSc.activeSessionPeakMw;
@@ -936,21 +959,29 @@ extern "C" unsigned opd2404_sc8547_report(char *out, size_t room)
         "sc8547: st=%d m=%u(id=0x%02x,r04=0x%02x,r07=0x%02x,r2b=0x%02x) "
         "s=%u(id=0x%02x,r04=0x%02x,r07=0x%02x,r2b=0x%02x) pdqc=%u fail=%u "
         "phy=%u code=%u pumps=%u frames=%u cutoffs=%u off_err=%u reason=%u model=%#x irq=%u/%u"
-        " arm=%u slv=%u vb=%u/%u vc=%u/%u ib=%u/%u f=0x%02x/0x%02x c2=%u c3=%u rst=%u er=0x%02x/0x%02x",
+        " arm=%u slv=%u vb=%u/%u vc=%u/%u ib=%u/%u f=0x%02x/0x%02x c2=%u c3=%u rst=%u er=0x%02x/0x%02x"
+        " pps_sc(act=%u,m=%u,s=%u,step=%u,rst=%u/%u,r06=0x%02x/0x%02x,r0f=0x%02x/0x%02x,vs=%u/%u,pk=%u,rsn=%u)",
         gSc.stage,
         gSc.present[0] ? 1u : 0u, gSc.devId[0], gSc.reg04[0], gSc.reg07[0], gSc.reg2b[0],
         gSc.present[1] ? 1u : 0u, gSc.devId[1], gSc.reg04[1], gSc.reg07[1], gSc.reg2b[1],
         gSc.pdqcCalls, gSc.i2cFail, unsigned(gSc.phy.phase), unsigned(gSc.phy.code),
-        gSc.pumps ? 1u : 0u, gSc.frames, gSc.cutoffs, gSc.stopFailed ? 1u : 0u,
+        (gSc.pumps || (gSc.pps.active && gSc.pps.masterOn)) ? 1u : 0u, gSc.frames, gSc.cutoffs, gSc.stopFailed ? 1u : 0u,
         unsigned(gSc.fault), unsigned(gSc.phy.model), unsigned(gSc.irqAttached),
         __atomic_load_n(&gSc.irqCount, __ATOMIC_RELAXED),
-        gSc.armStep, gSc.slavePumps ? 1u : 0u,
-        gSc.input.leg[0].vbus, gSc.input.leg[1].vbus,
-        gSc.input.leg[0].vbat, gSc.input.leg[1].vbat,
-        gSc.input.leg[0].ibus, gSc.input.leg[1].ibus,
+        gSc.armStep, (gSc.slavePumps || (gSc.pps.active && gSc.pps.slaveOn)) ? 1u : 0u,
+        gSc.pps.active ? gSc.pps.leg[0].vbus : gSc.input.leg[0].vbus,
+        gSc.pps.active ? gSc.pps.leg[1].vbus : gSc.input.leg[1].vbus,
+        gSc.pps.active ? gSc.pps.leg[0].vbat : gSc.input.leg[0].vbat,
+        gSc.pps.active ? gSc.pps.leg[1].vbat : gSc.input.leg[1].vbat,
+        gSc.pps.active ? gSc.pps.leg[0].ibus : gSc.input.leg[0].ibus,
+        gSc.pps.active ? gSc.pps.leg[1].ibus : gSc.input.leg[1].ibus,
         gSc.lastR0f[0], gSc.lastR0f[1],
         unsigned(gSc.phy.askVbusCount), unsigned(gSc.phy.askCurrentCount),
-        unsigned(gSc.restarts), unsigned(gSc.lastErrRx), unsigned(gSc.lastErrFlags));
+        unsigned(gSc.restarts), unsigned(gSc.lastErrRx), unsigned(gSc.lastErrFlags),
+        gSc.pps.active ? 1u : 0u, gSc.pps.masterOn ? 1u : 0u, gSc.pps.slaveOn ? 1u : 0u,
+        unsigned(gSc.pps.armStep), unsigned(gSc.pps.restarts), unsigned(gSc.pps.slaveRestarts),
+        gSc.pps.lastR06[0], gSc.pps.lastR06[1], gSc.pps.lastR0f[0], gSc.pps.lastR0f[1],
+        gSc.pps.leg[0].vsys, gSc.pps.leg[1].vsys, gSc.pps.maxPowerMw, unsigned(gSc.pps.lastReason));
     IOLockUnlock(gSc.lock);
     return n > 0 && static_cast<size_t>(n) < room ? static_cast<unsigned>(n) : 0;
 }
@@ -1017,7 +1048,8 @@ extern "C" bool opd2404_svooc_available()
     if (!gSc.lock) return false;
     IOLockLock(gSc.lock);
     const bool ok = gSc.ready && gSc.workerStarted && !gSc.stopFailed &&
-                    !gSc.session && !gSc.giveBack && gSc.present[0] && gSc.present[1];
+                    !gSc.session && !gSc.pps.active && !gSc.giveBack &&
+                    gSc.present[0] && gSc.present[1];
     IOLockUnlock(gSc.lock);
     return ok;
 }
@@ -1043,4 +1075,353 @@ extern "C" void opd2404_svooc_irq()
     IOLockLock(gSc.lock);
     if (gSc.session) IOLockWakeup(gSc.lock,&gSc.session,false);
     IOLockUnlock(gSc.lock);
+}
+
+namespace {
+
+bool ppsPortClearLocked()
+{
+    uint32_t status = 0, generation = 0;
+    return &qcom_ucsi_connection && qcom_ucsi_connection(&generation, &status) &&
+        padPpsWallSink(status) && generation == gSc.pps.generation &&
+        &opd2404_usb_device_enumerated && !opd2404_usb_device_enumerated() &&
+        &opd2404_dp_is_active && !opd2404_dp_is_active() &&
+        &qcom_ucsi_power_source && !qcom_ucsi_power_source();
+}
+
+bool ppsSampleLegLocked(unsigned i, PadPumpAdc &adc, bool *chgEnOut)
+{
+    const bool legOn = i ? gSc.pps.slaveOn : gSc.pps.masterOn;
+    uint8_t r06 = 0, r07 = 0, r0f = 0;
+    if (!scReadReg(i, 0x06u, r06)) return false;
+    gSc.pps.lastR06[i] = r06;
+    if (!legOn) {
+        // Pre-start: explicitly ignore bit 0x20 (VBUS_ERRORLO_STAT); only 0x58 are fatal.
+        if (r06 & 0x58u) return false;
+    } else {
+        if (!scReadReg(i, 0x0fu, r0f)) return false;
+        gSc.pps.lastR0f[i] = r0f;
+        if (r0f & 0xf8u) return false;
+    }
+    if (!scReadReg(i, 0x07u, r07)) return false;
+    gSc.reg07[i] = r07;
+    const bool chgEn = (r07 & 0x80u) != 0;
+    if (!legOn) {
+        if (chgEn) return false;
+    } else if (chgEnOut) {
+        *chgEnOut = chgEn;
+    }
+    uint8_t wd = 0;
+    if (!scReadReg(i, 0x09u, wd) || (legOn && !(wd & 0x07u))) return false;
+    auto readPair = [&](uint8_t reg, uint8_t highMask, uint16_t &value) {
+        for (unsigned attempt = 0; attempt < 3; ++attempt) {
+            uint16_t pair = 0;
+            uint8_t check = 0;
+            if (!scReadWord(i, reg, pair) || !scReadReg(i, reg, check)) return false;
+            if ((check & highMask) == (uint8_t(pair) & highMask)) {
+                value = uint16_t(((uint8_t(pair) & highMask) << 8) | uint8_t(pair >> 8));
+                return true;
+            }
+        }
+        return false;
+    };
+    uint16_t bus = 0, current = 0, cell = 0, die = 0, vsysRaw = 0;
+    if (!readPair(0x13u, 0x0fu, current) || !readPair(0x15u, 0x0fu, bus) ||
+        !readPair(0x1bu, 0x0fu, cell)) return false;
+    if (!readPair(0x1fu, 0x01u, die) || die > 511u) die = 0;
+    adc = padScAdc(bus, current, cell, die);
+    if (readPair(0x19u, 0x0fu, vsysRaw)) adc.vsys = (vsysRaw * 125u + 99u) / 100u;
+    return true;
+}
+
+bool ppsStopLocked(uint8_t reason)
+{
+    gSc.pps.lastReason = reason;
+    gSc.activePowerMw = 0;
+    bool off = true;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!gSc.present[i]) continue;
+        if (!verifiedMask(i, 0x07u, i ? 0x01u : 0x00u, 0x80u)) off = false;
+        if (!verifiedMask(i, 0x2bu, 0x00u, 0x80u)) off = false;
+    }
+    gSc.pps.masterOn = false;
+    gSc.pps.slaveOn = false;
+    gSc.pps.ucpArmed[0] = gSc.pps.ucpArmed[1] = false;
+    gSc.pps.active = false;
+    if (off) off = applyPdqcLocked();
+    gSc.stopFailed = !off;
+    if (gSc.pps.assertion) {
+        if (auto *root = IOService::getPMRootDomain()) root->releasePMAssertion(gSc.pps.assertion);
+        gSc.pps.assertion = 0;
+    }
+    return off;
+}
+
+} // namespace
+
+extern "C" bool opd2404_pps_available(void)
+{
+    if (!gSc.lock) return false;
+    IOLockLock(gSc.lock);
+    const bool ok = gSc.ready && !gSc.stopFailed && !gSc.session && !gSc.pps.active &&
+                    gSc.present[0] && gSc.present[1];
+    IOLockUnlock(gSc.lock);
+    return ok;
+}
+
+extern "C" bool opd2404_pps_stopped(void)
+{
+    if (!gSc.lock) return true;
+    IOLockLock(gSc.lock);
+    const bool ok = !gSc.pps.active && !gSc.pps.masterOn && !gSc.pps.slaveOn && !gSc.stopFailed;
+    IOLockUnlock(gSc.lock);
+    return ok;
+}
+
+extern "C" bool opd2404_pps_prepare(uint32_t ucsiGen, PadPumpAdc outLeg[2], uint8_t *outStep)
+{
+    if (!gSc.lock) return false;
+    IOLockLock(gSc.lock);
+    gSc.pps.armStep = 1;
+    gSc.pps.generation = ucsiGen;
+    gSc.pps.lastR06[0] = gSc.pps.lastR06[1] = 0;
+    gSc.pps.lastR0f[0] = gSc.pps.lastR0f[1] = 0;
+    gSc.pps.restarts = gSc.pps.slaveRestarts = 0;
+    gSc.pps.ucpArmed[0] = gSc.pps.ucpArmed[1] = false;
+    gSc.pps.masterOn = gSc.pps.slaveOn = false;
+    gSc.pps.polls = 0;
+    gSc.pps.maxPowerMw = 0;
+    gSc.pps.maxLegMa[0] = gSc.pps.maxLegMa[1] = 0;
+    gSc.pps.maxPathDropMv = 0;
+    gSc.pps.lastReason = PadPpsOk;
+
+    auto fail = [&](uint8_t stepNo) {
+        gSc.pps.armStep = stepNo;
+        if (outStep) *outStep = stepNo;
+        (void)ppsStopLocked(PadPpsScPrep);
+        IOLockUnlock(gSc.lock);
+        return false;
+    };
+
+    if (!gSc.ready || gSc.stopFailed || gSc.session || gSc.pps.active ||
+        !gSc.present[0] || !gSc.present[1] || !ppsPortClearLocked()) {
+        return fail(1);
+    }
+    auto *root = IOService::getPMRootDomain();
+    if (!root) return fail(2);
+    gSc.pps.assertion = root->createPMAssertion(kIOPMDriverAssertionCPUBit,
+        kIOPMDriverAssertionLevelOn, root, "SC8547A PPS");
+    if (!gSc.pps.assertion) return fail(2);
+
+    gSc.pps.armStep = 3;
+    // Never claim WCD DP/DM during PPS; keep VOOCPHY disabled (0x2b = 0x00) on both chips.
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!verifiedMask(i, 0x07u, i ? 0x01u : 0x00u, 0x80u) ||
+            !verifiedMask(i, 0x2bu, 0x00u, 0x80u) ||
+            !scWriteReg(i, 0x11u, 0x00u) ||
+            !scWriteReg(i, 0x00u, kScVbatOvp) ||
+            !scWriteReg(i, 0x01u, 0xbfu) ||
+            !scWriteReg(i, 0x02u, 0x01u) ||
+            !scWriteReg(i, 0x04u, 0x50u) ||
+            !scWriteReg(i, 0x05u, uint8_t(0x80u | kScIbusOcp)) ||
+            !scUpdateBits(i, 0x08u, 0xe0u, 0x00u) ||
+            !scWriteReg(i, 0x0du, 0x70u) ||
+            !scWriteReg(i, 0x09u, kPadPpsScWatchdog5s) ||
+            !scWriteReg(i, 0x10u, 0x02u) ||
+            !scWriteReg(i, 0x12u, 0x00u) ||
+            !scWriteReg(i, 0x3au, 0x60u) ||
+            !scWriteReg(i, 0x3bu, 0x04u) ||
+            (!i && !scWriteReg(0, 0x33u, 0xd1u)) ||
+            (i && (!scWriteReg(1, 0x30u, 0x7fu) || !scWriteReg(1, 0x3cu, 0x40u))) ||
+            !scWriteReg(i, 0x11u, 0x80u)) {
+            return fail(3);
+        }
+    }
+    gSc.reg04[0] = gSc.reg04[1] = 0x50u;
+    gSc.reg2b[0] = gSc.reg2b[1] = 0x00u;
+    gSc.pps.armStep = 4;
+    IOSleep(25);
+    for (unsigned i = 0; i < 2; ++i) {
+        uint8_t st06 = 0, latched = 0;
+        if (!scReadReg(i, 0x06u, st06) || !scReadReg(i, 0x0fu, latched)) return fail(4);
+    }
+    gSc.pps.armStep = 5;
+    bool sampled = false;
+    for (unsigned attempt = 0; attempt < 3u; ++attempt) {
+        if (ppsSampleLegLocked(0, gSc.pps.leg[0], nullptr) &&
+            ppsSampleLegLocked(1, gSc.pps.leg[1], nullptr) &&
+            gSc.pps.leg[0].vbus >= 4000u && gSc.pps.leg[1].vbus >= 4000u &&
+            gSc.pps.leg[0].vbat >= 3300u) {
+            sampled = true;
+            break;
+        }
+        if (attempt + 1u < 3u) IOSleep(20);
+    }
+    if (!sampled) return fail(5);
+    gSc.pps.armStep = 6;
+    if (gSc.pps.leg[0].vbus < 4000u || gSc.pps.leg[0].vbus > 5800u ||
+        gSc.pps.leg[1].vbus < 4000u || gSc.pps.leg[1].vbus > 5800u ||
+        gSc.pps.leg[0].vbat < 3300u || gSc.pps.leg[0].vbat >= 4455u ||
+        !ppsPortClearLocked()) {
+        return fail(6);
+    }
+    gSc.pps.active = true;
+    gSc.pps.armStep = 7;
+    if (outStep) *outStep = gSc.pps.armStep;
+    if (outLeg) { outLeg[0] = gSc.pps.leg[0]; outLeg[1] = gSc.pps.leg[1]; }
+    IOLockUnlock(gSc.lock);
+    return true;
+}
+
+extern "C" bool opd2404_pps_enable_master(void)
+{
+    if (!gSc.lock) return false;
+    IOLockLock(gSc.lock);
+    uint8_t stale0 = 0;
+    const bool ok = gSc.pps.active && !gSc.pps.masterOn && !gSc.session && !gSc.stopFailed &&
+                    ppsPortClearLocked() &&
+                    scWriteReg(0, 0x05u, uint8_t(0x80u | kScIbusOcp)) &&
+                    scUpdateBits(0, 0x08u, 0xe0u, 0x00u) &&
+                    scUpdateBits(0, 0x09u, 0x07u, 0x04u) &&
+                    scUpdateBits(1, 0x09u, 0x07u, 0x04u) &&
+                    scReadReg(0, 0x0fu, stale0) &&
+                    scWriteReg(0, 0x07u, 0x80u);
+    if (ok) {
+        gSc.pps.masterOn = true;
+        gSc.pps.ucpArmed[0] = false;
+        gSc.reg07[0] = 0x80u;
+    }
+    IOLockUnlock(gSc.lock);
+    return ok;
+}
+
+extern "C" bool opd2404_pps_enable_slave(void)
+{
+    if (!gSc.lock) return false;
+    IOLockLock(gSc.lock);
+    uint8_t stale1 = 0;
+    // Temporarily mask Master UCP during Slave parallel switch-in so the 50% load split never trips Master UCP.
+    const bool ok = gSc.pps.active && gSc.pps.masterOn && !gSc.pps.slaveOn && !gSc.session && !gSc.stopFailed &&
+                    ppsPortClearLocked() &&
+                    scWriteReg(0, 0x05u, uint8_t(0x80u | kScIbusOcp)) &&
+                    scWriteReg(1, 0x05u, uint8_t(0x80u | kScIbusOcp)) &&
+                    scUpdateBits(1, 0x08u, 0xe0u, 0x00u) &&
+                    scUpdateBits(0, 0x09u, 0x07u, 0x04u) &&
+                    scUpdateBits(1, 0x09u, 0x07u, 0x04u) &&
+                    scReadReg(1, 0x0fu, stale1) &&
+                    scWriteReg(1, 0x07u, 0x81u);
+    if (ok) {
+        gSc.pps.ucpArmed[0] = false;
+        gSc.pps.ucpArmed[1] = false;
+        gSc.pps.slaveOn = true;
+        gSc.reg07[1] = 0x81u;
+    }
+    IOLockUnlock(gSc.lock);
+    return ok;
+}
+
+extern "C" bool opd2404_pps_sample(uint32_t buckMw, PadPumpAdc outLeg[2], uint8_t *outFault)
+{
+    if (outFault) *outFault = PadPpsOk;
+    if (!gSc.lock) { if (outFault) *outFault = PadPpsScPrep; return false; }
+    IOLockLock(gSc.lock);
+    if (!gSc.pps.active || gSc.session || gSc.stopFailed) {
+        if (outFault) *outFault = PadPpsPort;
+        IOLockUnlock(gSc.lock);
+        return false;
+    }
+    if (!ppsPortClearLocked()) {
+        if (outFault) *outFault = PadPpsPort;
+        IOLockUnlock(gSc.lock);
+        return false;
+    }
+    // Feed both 5s watchdogs on every poll (preserving 2:1 mode bits configured at 5V).
+    if (!scUpdateBits(0, 0x09u, 0x07u, 0x04u) ||
+        !scUpdateBits(1, 0x09u, 0x07u, 0x04u)) {
+        if (outFault) *outFault = PadPpsScPrep;
+        IOLockUnlock(gSc.lock);
+        return false;
+    }
+    bool masterEn = false, slaveEn = false;
+    if (!ppsSampleLegLocked(0, gSc.pps.leg[0], &masterEn) ||
+        !ppsSampleLegLocked(1, gSc.pps.leg[1], &slaveEn)) {
+        if (outFault) *outFault = PadPpsOutputOvp;
+        IOLockUnlock(gSc.lock);
+        return false;
+    }
+    const auto &m = gSc.pps.leg[0];
+    const auto &s = gSc.pps.leg[1];
+    // Bounded CHG_EN self-healing matching real-silicon v0.6.88 behavior.
+    // Under load (e.g., sibling pump drawing current across cable IR), VBUS-2*VBAT can dip near 0 mV.
+    if (gSc.pps.masterOn && !masterEn) {
+        const int margin = int(m.vbus) - 2 * int(m.vbat);
+        uint8_t stale0 = 0;
+        if (margin < -50 || margin > 750 || gSc.pps.restarts >= 3 ||
+            !scWriteReg(0, 0x05u, uint8_t(0x80u | kScIbusOcp)) ||
+            !scUpdateBits(0, 0x08u, 0xe0u, 0x00u) ||
+            !scUpdateBits(0, 0x09u, 0x07u, 0x04u) ||
+            !scReadReg(0, 0x0fu, stale0) ||
+            !scWriteReg(0, 0x07u, 0x80u)) {
+            if (outFault) *outFault = PadPpsMasterStart;
+            IOLockUnlock(gSc.lock);
+            return false;
+        }
+        gSc.pps.ucpArmed[0] = false;
+        ++gSc.pps.restarts;
+    }
+    if (gSc.pps.slaveOn && !slaveEn) {
+        const uint32_t sRef = (s.vbat >= 500u) ? s.vbat : m.vbat;
+        const int sMargin = int(s.vbus) - 2 * int(sRef);
+        uint8_t stale1 = 0;
+        if (sMargin < -50 || sMargin > 750 || gSc.pps.slaveRestarts >= 2 ||
+            !scWriteReg(1, 0x05u, uint8_t(0x80u | kScIbusOcp)) ||
+            !scUpdateBits(1, 0x08u, 0xe0u, 0x00u) ||
+            !scUpdateBits(1, 0x09u, 0x07u, 0x04u) ||
+            !scReadReg(1, 0x0fu, stale1) ||
+            !scWriteReg(1, 0x07u, 0x81u)) {
+            if (outFault) *outFault = PadPpsSlaveStart;
+            IOLockUnlock(gSc.lock);
+            return false;
+        }
+        gSc.pps.ucpArmed[1] = false;
+        ++gSc.pps.slaveRestarts;
+    }
+    if (gSc.pps.masterOn && gSc.pps.slaveOn) {
+        for (unsigned i = 0; i < 2; ++i) {
+            if (!gSc.pps.ucpArmed[i] && gSc.pps.leg[i].ibus > 600u) {
+                if (!scUpdateBits(i, 0x05u, 0x80u, 0x00u) ||
+                    !scUpdateBits(i, 0x08u, 0xe0u, 0xe0u)) {
+                    if (outFault) *outFault = PadPpsScPrep;
+                    IOLockUnlock(gSc.lock);
+                    return false;
+                }
+                gSc.pps.ucpArmed[i] = true;
+            }
+        }
+        const uint32_t totalMw = padPumpPowerMw(gSc.pps.leg) + buckMw;
+        gSc.activePowerMw = totalMw;
+        if (totalMw > gSc.activeSessionPeakMw) gSc.activeSessionPeakMw = totalMw;
+        gSc.peakPowerMw = gSc.activeSessionPeakMw;
+        if (totalMw > gSc.pps.maxPowerMw) gSc.pps.maxPowerMw = totalMw;
+        for (unsigned i = 0; i < 2; ++i) {
+            if (gSc.pps.leg[i].ibus > gSc.pps.maxLegMa[i]) gSc.pps.maxLegMa[i] = gSc.pps.leg[i].ibus;
+        }
+        const uint32_t drop = (s.vsys > m.vbat && m.vbat >= 3000u) ? (s.vsys - m.vbat) : 0u;
+        if (drop > gSc.pps.maxPathDropMv) gSc.pps.maxPathDropMv = drop;
+    }
+    ++gSc.pps.polls;
+    if (outLeg) { outLeg[0] = gSc.pps.leg[0]; outLeg[1] = gSc.pps.leg[1]; }
+    IOLockUnlock(gSc.lock);
+    return true;
+}
+
+extern "C" bool opd2404_pps_stop(uint8_t reason)
+{
+    if (!gSc.lock) return true;
+    IOLockLock(gSc.lock);
+    const bool ok = (gSc.pps.active || gSc.pps.masterOn || gSc.pps.slaveOn || gSc.stopFailed)
+        ? ppsStopLocked(reason)
+        : true;
+    IOLockUnlock(gSc.lock);
+    return ok;
 }

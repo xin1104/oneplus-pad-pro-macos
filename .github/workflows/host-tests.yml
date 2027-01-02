@@ -58,6 +58,7 @@ jobs:
           #if defined(__has_include)
           #if __has_include("package/PadChargePolicy.h")
           #include "package/PadChargePolicy.h"
+          #include "package/PadPps.h"
           #include "package/PadColorPolicy.h"
           #endif
           #endif
@@ -82,6 +83,7 @@ jobs:
           #if defined(__has_include)
           #if __has_include("package/PadChargePolicy.h")
           #include "package/PadChargePolicy.h"
+          #include "package/PadPps.h"
           #include "package/PadColorPolicy.h"
           #endif
           #endif
