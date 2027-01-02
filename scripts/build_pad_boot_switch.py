@@ -13,8 +13,19 @@ import plistlib
 import shutil
 import struct
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from toolchain.macho_signature import (  # noqa: E402
+    DEFAULT_SIGN_PAGE_BYTES,
+    EMPTY_CMS_BLOB,
+    EMPTY_REQUIREMENTS_BLOB,
+    encode_der_entitlements,
+    resign_macho_adhoc,
+)
 SRC = ROOT / "userland/boot-switch/boot-switch.c"
 IDENT = "org.opd2404.boot-switch"
 BINARY = "bin/boot-switch"
@@ -73,225 +84,6 @@ def write_bundle_code_resources(contents_dir: Path) -> Path:
     seal.parent.mkdir(parents=True, exist_ok=True)
     seal.write_bytes(plistlib.dumps(code_resources))
     return seal
-
-
-def _der_len(n: int) -> bytes:
-    if n < 0x80:
-        return bytes((n,))
-    raw = n.to_bytes((n.bit_length() + 7) // 8, "big")
-    return bytes((0x80 | len(raw),)) + raw
-
-
-def _der_tlv(tag: int, body: bytes) -> bytes:
-    return bytes((tag,)) + _der_len(len(body)) + body
-
-
-def _der_encode_int(val: int) -> bytes:
-    if val == 0:
-        raw = b"\x00"
-    elif val > 0:
-        raw = val.to_bytes((val.bit_length() + 8) // 8, "big")
-    else:
-        nbytes = ((val + 1).bit_length() + 8) // 8
-        raw = val.to_bytes(nbytes, "big", signed=True)
-    return _der_tlv(0x02, raw)
-
-
-def _der_encode_entitlement_dict(mapping: dict) -> bytes:
-    """将字典编码为 Apple CoreEntitlements 规范上下文构造标签 0xB0，并按原始键名 UTF-8 字节序排序。"""
-    entries = []
-    for k, v in sorted(mapping.items(), key=lambda kv: str(kv[0]).encode("utf-8")):
-        key_bytes = str(k).encode("utf-8")
-        entries.append(_der_tlv(0x30, _der_tlv(0x0C, key_bytes) + _der_encode_entitlement_value(v)))
-    return _der_tlv(0xB0, b"".join(entries))
-
-
-def _der_encode_entitlement_value(val) -> bytes:
-    if isinstance(val, bool):
-        return _der_tlv(0x01, b"\xff" if val else b"\x00")
-    if isinstance(val, int):
-        return _der_encode_int(val)
-    if isinstance(val, str):
-        return _der_tlv(0x0C, val.encode("utf-8"))
-    if isinstance(val, (list, tuple)):
-        return _der_tlv(0x30, b"".join(_der_encode_entitlement_value(v) for v in val))
-    if isinstance(val, dict):
-        return _der_encode_entitlement_dict(val)
-    raise TypeError(f"不支持的 Entitlement DER 值类型: {type(val).__name__}")
-
-
-def encode_der_entitlements(entitlements_dict: dict) -> bytes:
-    """将 Entitlements 字典编码为 Apple CoreEntitlements 规范 ASN.1 DER（[APPLICATION 16] { INT(1), CONT [16] }）。"""
-    return _der_tlv(0x70, _der_encode_int(1) + _der_encode_entitlement_dict(entitlements_dict))
-
-
-EMPTY_REQUIREMENTS_BLOB = struct.pack(">3I", 0xFADE0C01, 12, 0)
-EMPTY_CMS_BLOB = struct.pack(">2I", 0xFADE0B01, 8)
-
-
-def resign_macho_adhoc(
-    binary_path: Path,
-    ident: str,
-    *,
-    entitlements_plist: Path | None = None,
-    special_slots: dict[int, bytes] | None = None,
-    main_binary: bool = True,
-) -> bytes:
-    """将 thin arm64e Mach-O 重签为 Apple codesign/rcodesign 标准兼容的 v0x20400 Ad-Hoc SuperBlob。
-
-    补齐 ldid-metal 缺失的 __TEXT execSegBase/execSegLimit/execSegFlags(CS_EXECSEG_MAIN_BINARY)、
-    CSSLOT_REQUIREMENTS (slot 2 / -2)、CSSLOT_DER_ENTITLEMENTS (slot 7 / -7) 及空 CMS 槽位，
-    避免 macOS 27 Gatekeeper / syspolicyd 误报“.app 已损坏”。
-    """
-    path = Path(binary_path)
-    raw = bytearray(path.read_bytes())
-    if len(raw) < 32:
-        raise ValueError("Mach-O 文件头不完整")
-    magic, cpu, sub, kind, ncmds, sizeofcmds = struct.unpack_from("<6I", raw, 0)
-    valid_kinds = (2,) if main_binary else (6, 8)
-    if (magic, cpu) != (0xFEEDFACF, 0x100000C) or kind not in valid_kinds:
-        raise ValueError("Mach-O 类型与待签名的 arm64/arm64e 程序或插件不符")
-
-    at = 32
-    end = 32 + sizeofcmds
-    if end > len(raw):
-        raise ValueError("Mach-O 加载命令越界")
-    text_fileoff = 0
-    text_filesize = 0
-    linkedit_cmd_off = None
-    linkedit_fileoff = 0
-    cs_cmd_off = None
-    cs_dataoff = None
-
-    for _ in range(ncmds):
-        cmd, cmdsize = struct.unpack_from("<2I", raw, at)
-        if cmd == 0x19:  # LC_SEGMENT_64
-            segname = bytes(raw[at + 8 : at + 24]).split(b"\0", 1)[0]
-            _, _, fileoff, filesize = struct.unpack_from("<4Q", raw, at + 24)
-            if segname == b"__TEXT":
-                text_fileoff = fileoff
-                text_filesize = filesize
-            elif segname == b"__LINKEDIT":
-                linkedit_cmd_off = at
-                linkedit_fileoff = fileoff
-        elif cmd == 0x1D:  # LC_CODE_SIGNATURE
-            cs_cmd_off = at
-            cs_dataoff, _ = struct.unpack_from("<2I", raw, at + 8)
-        at += cmdsize
-
-    if cs_cmd_off is None or cs_dataoff is None or linkedit_cmd_off is None:
-        raise ValueError("Mach-O 缺少 LC_CODE_SIGNATURE 或 __LINKEDIT 段")
-    if text_filesize == 0:
-        raise ValueError("Mach-O 缺少有效的 __TEXT 段大小")
-
-    code_limit = cs_dataoff
-    # 先截断旧签名，确保待哈希代码区精确为 [0, code_limit)
-    del raw[code_limit:]
-
-    slots_data: dict[int, bytes] = dict(special_slots or {})
-    extra_blobs: list[tuple[int, bytes]] = [(2, EMPTY_REQUIREMENTS_BLOB)]
-    slots_data[2] = EMPTY_REQUIREMENTS_BLOB
-
-    if entitlements_plist is not None and Path(entitlements_plist).is_file():
-        xml_bytes = Path(entitlements_plist).read_bytes()
-        ent_dict = plistlib.loads(xml_bytes)
-        if isinstance(ent_dict, dict) and ent_dict:
-            xml_blob = struct.pack(">2I", 0xFADE7171, 8 + len(xml_bytes)) + xml_bytes
-            der_body = encode_der_entitlements(ent_dict)
-            der_blob = struct.pack(">2I", 0xFADE7172, 8 + len(der_body)) + der_body
-            extra_blobs.append((5, xml_blob))
-            extra_blobs.append((7, der_blob))
-            slots_data[5] = xml_blob
-            slots_data[7] = der_blob
-
-    extra_blobs.append((0x10000, EMPTY_CMS_BLOB))
-
-    page_shift = 12
-    page_size = 1 << page_shift
-    n_code_slots = (code_limit + page_size - 1) // page_size
-    n_special_slots = max(slots_data.keys()) if slots_data else 0
-
-    ident_bytes = ident.encode("utf-8") + b"\x00"
-    # CodeDirectory v0x20400 头部长度固定为 88 字节：
-    # 44B (v0x20001 base) + 4B scatterOffset + 4B teamOffset + 4B spare3 + 8B codeLimit64 + 8B execSegBase + 8B execSegLimit + 8B execSegFlags = 88B
-    cd_header_len = 88
-    ident_offset = cd_header_len
-    hash_offset = ident_offset + len(ident_bytes) + n_special_slots * 32
-
-    special_hashes = bytearray()
-    for slot_idx in range(n_special_slots, 0, -1):
-        payload = slots_data.get(slot_idx)
-        special_hashes.extend(hashlib.sha256(payload).digest() if payload is not None else (b"\x00" * 32))
-
-    # 先确定 SuperBlob 最终尺寸并回写头部 LC_CODE_SIGNATURE 与 __LINKEDIT，再计算代码页哈希，
-    # 确保 page 0 的 SHA-256 严格覆盖更新后的加载命令。
-    cd_len = hash_offset + n_code_slots * 32
-    sb_header_len = 12 + (1 + len(extra_blobs)) * 8
-    sb_raw_len = sb_header_len + cd_len + sum(len(b) for _, b in extra_blobs)
-    sb_pad = (-sb_raw_len) % 16
-    new_cs_size = sb_raw_len + sb_pad
-
-    struct.pack_into("<2I", raw, cs_cmd_off + 8, code_limit, new_cs_size)
-    new_linkedit_filesize = (code_limit + new_cs_size) - linkedit_fileoff
-    new_linkedit_vmsize = (new_linkedit_filesize + 0x3FFF) & ~0x3FFF
-    struct.pack_into("<Q", raw, linkedit_cmd_off + 32, new_linkedit_vmsize)
-    struct.pack_into("<Q", raw, linkedit_cmd_off + 48, new_linkedit_filesize)
-
-    code_hashes = bytearray()
-    for i in range(n_code_slots):
-        chunk = raw[i * page_size : min((i + 1) * page_size, code_limit)]
-        code_hashes.extend(hashlib.sha256(chunk).digest())
-
-    exec_seg_flags = 0x1 if main_binary else 0x0  # CS_EXECSEG_MAIN_BINARY
-    cd_header = struct.pack(
-        ">9I4B4IQ3Q",
-        0xFADE0C02,          # magic
-        cd_len,              # length
-        0x20400,             # version
-        0x00000002,          # flags: CS_ADHOC
-        hash_offset,         # hashOffset
-        ident_offset,        # identOffset
-        n_special_slots,     # nSpecialSlots
-        n_code_slots,        # nCodeSlots
-        code_limit,          # codeLimit
-        32,                  # hashSize (SHA-256)
-        2,                   # hashType (kSecCodeSignatureHashSHA256)
-        0,                   # platform
-        page_shift,          # pageSize (log2 = 12 -> 4096)
-        0,                   # spare2
-        0,                   # scatterOffset
-        0,                   # teamOffset
-        0,                   # spare3
-        0,                   # codeLimit64
-        text_fileoff,        # execSegBase
-        text_filesize,       # execSegLimit
-        exec_seg_flags,      # execSegFlags
-    )
-    assert len(cd_header) == cd_header_len
-    cd_blob = cd_header + ident_bytes + bytes(special_hashes) + bytes(code_hashes)
-    assert len(cd_blob) == cd_len
-
-    all_blobs = [(0, cd_blob), *extra_blobs]
-    offsets = []
-    cur = sb_header_len
-    for slot_id, blob in all_blobs:
-        offsets.append((slot_id, cur))
-        cur += len(blob)
-    assert cur == sb_raw_len
-    superblob = bytearray(struct.pack(">3I", 0xFADE0CC0, cur, len(all_blobs)))
-    for slot_id, off in offsets:
-        superblob.extend(struct.pack(">2I", slot_id, off))
-    for _, blob in all_blobs:
-        superblob.extend(blob)
-    if sb_pad:
-        superblob.extend(b"\x00" * sb_pad)
-    assert len(superblob) == new_cs_size
-
-    raw.extend(superblob)
-
-    final_bytes = bytes(raw)
-    path.write_bytes(final_bytes)
-    return final_bytes
 
 
 def verify_macho_cdhash(data, expected_ident, *, special_slots=None, require_execseg=False, bundle=False):

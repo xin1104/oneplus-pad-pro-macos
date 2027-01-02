@@ -25,14 +25,21 @@ STOCK = {
     "regdb.bin": ("regdb.bin", "b16bf3cd845604f74054c929ad75bd6e204f08396991097716f1145498315362"),
 }
 
-def station_service(out, owner_trust):
+def build_station_binary(out):
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    if str(ROOT / "scripts") not in sys.path:
+        sys.path.insert(0, str(ROOT / "scripts"))
+    from build_pad_native_metal_r3 import linux_multiarch
+    multiarch = linux_multiarch()
     module = ROOT / "sources/UniXNU-sheng/drivers/Ath12kWifi"
     work = ROOT / ".cache/pad-metal-linux"
     llvm = work / "llvm-apt/sysroot/usr"
+    sdk = os.environ.get("PAD_METAL_SDK") or str(work / "sdk-extract/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk")
     env = dict(os.environ, PATH=f"{work}/bin:{os.environ['PATH']}", PAD_METAL_BIN=str(work / "bin"),
                PAD_METAL_LLVM=str(llvm / "lib/llvm-24/bin"),
-               PAD_METAL_SDK=str(work / "sdk-extract/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk"),
-               LD_LIBRARY_PATH=f"{llvm}/lib/x86_64-linux-gnu:{llvm}/lib/llvm-24/lib")
+               PAD_METAL_SDK=sdk, UNIXNU_SDKROOT=sdk,
+               LD_LIBRARY_PATH=f"{llvm}/lib/{multiarch}:{llvm}/lib/llvm-24/lib")
     binary = out / "unixnu-wpa_supplicant"
     # Upstream stages symlinks and rewrites its out/ directory. Give this
     # build a private tree, sharing only the locked source inputs.
@@ -55,13 +62,25 @@ def station_service(out, owner_trust):
     # 统一使用 ldid-metal（4 KiB 代码签名分页），与其余全部 macOS 用户态二进制及上游保持一致
     subprocess.run([work / "bin/ldid-metal", f"-S{entitlements}", "-Hsha256",
                     f"-I{identifier}", binary], env=env, check=True)
-    sys.path.insert(0, str(ROOT / "toolchain"))
-    from macho_signature import inspect
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from toolchain.macho_signature import DEFAULT_SIGN_PAGE_BYTES, inspect, resign_macho_adhoc
     from scripts.build_pad_boot_switch import verify_macho_cdhash
-    verified = verify_macho_cdhash(binary.read_bytes(), identifier)
-    if verified["code_directory_page_bytes"] != 4096:
+    resign_macho_adhoc(binary, identifier, entitlements_plist=entitlements,
+                       code_page_bytes=DEFAULT_SIGN_PAGE_BYTES)
+    verified = verify_macho_cdhash(binary.read_bytes(), identifier, require_execseg=True)
+    if verified["code_directory_page_bytes"] != DEFAULT_SIGN_PAGE_BYTES:
         raise ValueError(f"unixnu-wpa_supplicant 签名页大小异常: {verified['code_directory_page_bytes']}")
-    signature = inspect(binary, identifier, subtypes=(0x80000002, 0x81000002))
+    signature = inspect(binary, identifier, subtypes=(0x80000002, 0x81000002),
+                        code_page_bytes=DEFAULT_SIGN_PAGE_BYTES)
+    if verified["cdhash"] != signature["cdhash"]:
+        raise ValueError("Station service CodeDirectory hashes disagree")
+    return binary, signature
+
+
+def station_service(out, owner_trust):
+    binary, signature = build_station_binary(out)
+    identifier = signature["identifier"]
     prior = ROOT / owner_trust["path"]
     if hashlib.sha256(prior.read_bytes()).hexdigest() != owner_trust["sha256"]:
         raise ValueError("The signed GPU runtime trust bundle differs from the recorded input")

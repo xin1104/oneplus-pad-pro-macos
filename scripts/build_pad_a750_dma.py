@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -149,7 +150,16 @@ ArmSmmu4KStatus ArmSmmu4KSyncContextTlbRanges(const ArmSmmu4KIo *io, uint64_t co
 
 
 if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
-    subprocess.run([sys.executable, device / "scripts/prepare_pad_a750_gmu.py", "--output", out], check=True)
+    offline = os.environ.get("UNIXNU_PAD_BOARD_HEADERS") == "1"
+    if offline:
+        if os.environ.get("UNIXNU_PAD_EMBED_GPU_FIRMWARE") == "1":
+            raise SystemExit("The checked-in profile only supports firmware supplied at boot")
+        for name in ("PadA750CpSource.h", "PadA750DcvsSource.h", "PadA750HfiSource.h",
+                     "PadA750ZapSource.h", "ShengGmuCommandDbSource.h", "ShengGmuSource.h",
+                     "ShengGmuVotesSource.h"):
+            shutil.copyfile(device / "package" / name, out / name)
+    else:
+        subprocess.run([sys.executable, device / "scripts/prepare_pad_a750_gmu.py", "--output", out], check=True)
     platform = device / "sources/UniXNU-sm8550-common/kits/Sm8550Platform"
     sheng = device / "sources/UniXNU-sheng/package"
     firmware_kit = upstream / "kits/AdrenoFirmware"
@@ -739,10 +749,13 @@ void fenceCall(""",
         sources += [publish, user_client, submit, adreno / "NativeAdrenoTimer.cpp"]
         subprocess.run([sys.executable, device / "scripts/build_pad_a750_accelerator.py", tree], check=True)
     sources += [firmware_kit / f"{name}.c" for name in ("AdrenoFirmware", "AdrenoHfiStartup", "AdrenoHfiVotes")]
-    inputs = json.loads((out / "a750-gmu-inputs.json").read_text())
-    assets = {"pad_a750_gmu_image": device / inputs["firmware"]["path"],
-              "pad_a750_sqe_image": device / inputs["sqe_firmware"]["path"],
-              "pad_a750_zap_image": device / inputs["signed_zap"]["asset"]["path"]}
+    if offline:
+        assets = dict.fromkeys(("pad_a750_gmu_image", "pad_a750_sqe_image", "pad_a750_zap_image"))
+    else:
+        inputs = json.loads((out / "a750-gmu-inputs.json").read_text())
+        assets = {"pad_a750_gmu_image": device / inputs["firmware"]["path"],
+                  "pad_a750_sqe_image": device / inputs["sqe_firmware"]["path"],
+                  "pad_a750_zap_image": device / inputs["signed_zap"]["asset"]["path"]}
 objects = []
 for source in sources:
     record = recipes[source.suffix]

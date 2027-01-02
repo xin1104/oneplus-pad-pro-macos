@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Fetch and qualify the same-release concrete original display ABI reference."""
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -16,7 +17,20 @@ from unixnu.config import Context
 from kc_image import Image
 
 
-def main():
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--build", default="26C5035r",
+                    help="Target macOS build version matching out/build/ipsw/<build> and scripts/abi-<build>/legacy-display-<build>.json (or scripts/legacy-display-<build>.json)")
+    args = ap.parse_args(argv)
+    build = args.build
+    abi_path = ROOT / f"scripts/abi-{build}/legacy-display-{build}.json"
+    if not abi_path.is_file():
+        abi_path = ROOT / f"scripts/legacy-display-{build}.json"
+    kc_path = ROOT / f"out/build/ipsw/{build}/kernelcache.decompressed"
+    if not abi_path.is_file():
+        raise SystemExit(f"Missing legacy display ABI table: {abi_path}")
+    if not kc_path.is_file():
+        raise SystemExit(f"Missing decompressed kernelcache: {kc_path}")
     options = cli.parser().parse_args(["ipsw", "info", "-D", str(ROOT), "--os", "macos-27"])
     ctx = Context(options)
     source = ipsw.Ipsw(ctx)
@@ -53,9 +67,9 @@ def main():
     family = Image(data, oracle.entries["com.apple.iokit.IOMobileGraphicsFamily"][1])
     family_table = next(address for address, names in family.symbols().items()
                         if "__ZTV25IOMobileFramebufferLegacy" in names) + 16
-    target = Image((ROOT / "out/build/ipsw/26C5035r/kernelcache.decompressed").read_bytes())
+    target = Image(kc_path.read_bytes())
     target_fixups = target.fixups()
-    abi = json.loads((ROOT / "scripts/legacy-display-26C5035r.json").read_text())
+    abi = json.loads(abi_path.read_text())
     base = int(abi["vtable"], 16)
     if any(fixups[family_table + index * 8][1:] != target_fixups[base + index * 8][1:]
            for index in range(len(abi["slots"]))):
@@ -66,7 +80,7 @@ def main():
         if value[1:] != (1, 0, int(abi["slots"][index][1], 16), 1):
             raise SystemExit("Concrete original display has another abstract-method schema")
         overrides[str(index)] = dict(target=hex(value[0]), diversity=value[3], auth=1, key=0, address_diversity=1)
-    record = dict(parent_ipsw=source.spec, build="26C5035r", device_class="vma2macosap",
+    record = dict(parent_ipsw=source.spec, build=build, device_class="vma2macosap",
                   member=source.member("KernelCache"), component_digest_hex=digest.hex(),
                   packed_sha256=hashlib.sha256(encoded).hexdigest(), decompressed_sha256=hashlib.sha256(data).hexdigest(),
                   decompressed_path=str(path.relative_to(ROOT)), oracle_class="AppleParavirtDisplay",

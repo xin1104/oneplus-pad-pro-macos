@@ -7,8 +7,12 @@ from pathlib import Path
 import plistlib
 import struct
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from toolchain.macho_signature import DEFAULT_SIGN_PAGE_BYTES, resign_macho_adhoc  # noqa: E402
 WORK = ROOT / ".cache/pad-metal-linux"
 SRC = ROOT / "package/coverd/unixnu-coverd.c"
 SRC_BT = ROOT / "package/coverd/coverd_bt.m"
@@ -85,6 +89,8 @@ def main() -> None:
         check=True,
     )
 
+    resign_macho_adhoc(binary, "org.unixnu.coverd", entitlements_plist=ENTITLEMENTS,
+                       code_page_bytes=DEFAULT_SIGN_PAGE_BYTES)
     data = binary.read_bytes()
     magic, cpu, sub, kind, count = struct.unpack_from("<5I", data)
     if (magic, cpu, kind) != (0xfeedfacf, 0x100000c, 2) or sub not in (0x80000002, 0x81000002):

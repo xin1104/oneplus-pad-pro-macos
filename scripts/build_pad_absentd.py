@@ -8,6 +8,9 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from toolchain.macho_signature import DEFAULT_SIGN_PAGE_BYTES, resign_macho_adhoc  # noqa: E402
 WORK = ROOT / ".cache/pad-metal-linux"
 SRC = ROOT / "sources/UniXNU/scripts/absent-service/absentd.c"
 OUT = ROOT / "out/power-caihong/absentd"
@@ -52,6 +55,7 @@ def main() -> None:
         check=True,
     )
 
+    resign_macho_adhoc(binary, "org.unixnu.absentd", code_page_bytes=DEFAULT_SIGN_PAGE_BYTES)
     import struct
     data = binary.read_bytes()
     magic, cpu, sub, kind, count = struct.unpack_from("<5I", data)

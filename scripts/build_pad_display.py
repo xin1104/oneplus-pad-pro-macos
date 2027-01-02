@@ -53,7 +53,16 @@ def main():
     # The original user client tests byte 0x8c before dispatching setAPIPowerState.
     # The donor display enables it in start_hardware after accepting scanout.
     fam_base = int(abi["family_text"][0], 16)
-    if (entry.read(0xfffffe00086c9da8, 8) != bytes.fromhex("2800805268320239")
+    power_site = 0xfffffe00086c9da8  # 26C5035r
+    if build == "26C62":
+        # The 26C62 VMA2 collection moved the block. Check both the signed
+        # reference's digest and the method containing the same store.
+        if oracle_record["decompressed_sha256"] != "96d4d0ca6f528aebf92d6ed4cd6c0abce454d044f85d0c89cb117187ff771c3c":
+            raise SystemExit("Unexpected 26C62 VMA2 display reference")
+        power_site = 0xfffffe00086ce158
+        if "____ZN20AppleParavirtDisplay14start_hardwareEv_block_invoke" not in entry.symbols().get(power_site - 0x174, ()):
+            raise SystemExit("Unexpected 26C62 start_hardware block")
+    if (entry.read(power_site, 8) != bytes.fromhex("2800805268320239")
             or original_family.read(fam_base + 0x7d70, 8) != bytes.fromhex("08304239e8020036")):
         raise SystemExit("Review the original macOS framebuffer API-power capability")
     if (original_family.read(fam_base + 0x1ee0c, 4) != bytes.fromhex("a8d661b9")

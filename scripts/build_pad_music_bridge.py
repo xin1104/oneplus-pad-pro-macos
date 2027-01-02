@@ -8,9 +8,13 @@ import json
 import os
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from toolchain.macho_signature import DEFAULT_SIGN_PAGE_BYTES, resign_macho_adhoc  # noqa: E402
 WORK = ROOT / ".cache/pad-metal-linux"
 SRC_DIR = ROOT / "package/music-bridge"
 OUT = ROOT / "out/power-caihong/music-bridge"
@@ -147,6 +151,7 @@ def main() -> None:
         check=True,
     )
 
+    resign_macho_adhoc(dylib, IDENT, main_binary=False, code_page_bytes=DEFAULT_SIGN_PAGE_BYTES)
     meta = verify_dylib_and_cdhash(dylib, IDENT)
     report = {
         "built": True,

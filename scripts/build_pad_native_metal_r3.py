@@ -19,10 +19,11 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_pad_boot_switch import write_bundle_code_resources
+from build_pad_boot_switch import resign_macho_adhoc, write_bundle_code_resources
 from build_pad_guarded_metal import sha, signed_plugin, write_json
 from build_pad_turnip_tiles import BUNDLE, ROOT, WORK, tool_environment
 from pad_recorded_bridge import machine_authentication
@@ -141,10 +142,34 @@ def compile_parallel(jobs: list[tuple[list[str], Path]], env: dict) -> None:
             f.result()
 
 
+def linux_multiarch() -> str:
+    # The build host runs LLVM tools. The GPU target is always Darwin arm64e.
+    triplet = sysconfig.get_config_var("MULTIARCH")
+    if triplet in ("aarch64-linux-gnu", "x86_64-linux-gnu"):
+        return triplet
+    if sys.platform == "linux":
+        raise RuntimeError(f"Unsupported Linux build host: {triplet!r}")
+    return "x86_64-linux-gnu"  # Existing non-Linux inspection and test fixtures.
+
+
+def r3_environment(sdk: Path | None = None) -> dict:
+    multiarch = linux_multiarch()
+    env = tool_environment(multiarch=multiarch)
+    env["PAD_METAL_LIBDIR"] = str(Path(env["PAD_METAL_LLVM"]).parents[1] / multiarch)
+    chosen = sdk if sdk is not None else (Path(os.environ["PAD_METAL_SDK"]) if os.environ.get("PAD_METAL_SDK") else None)
+    if chosen is not None:
+        chosen = chosen.resolve(strict=True)
+        for rel in ("SDKSettings.json", "System/Library/PrivateFrameworks/IOGPU.framework/IOGPU.tbd"):
+            if not (chosen / rel).is_file():
+                raise FileNotFoundError(chosen / rel)
+        env["PAD_METAL_SDK"] = str(chosen)
+    return env
+
+
 def ensure_pac_tool(env: dict) -> Path:
     llvm = Path(env["PAD_METAL_LLVM"])
     headers = llvm.parent / "include"
-    libs = llvm.parents[2] / "lib/x86_64-linux-gnu"
+    libs = Path(env["PAD_METAL_LIBDIR"])
     work = STAGE / "arm64e-ir"
     work.mkdir(parents=True, exist_ok=True)
     source = ROOT / "toolchain/pad_rust_arm64e.cpp"
@@ -564,6 +589,10 @@ def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust
          f"-E1:{contents / 'Info.plist'}", f"-E3:{seal}", str(binary)],
         check=True, env=env,
     )
+    # With no certificate, ldid can still emit an Apple certificate requirement.
+    # Use the same ad-hoc bundle signature and resource slots as the board HAL.
+    resign_macho_adhoc(binary, "org.blu-sharky.NativeAdrenoMetal", main_binary=False,
+                       special_slots={1: (contents / "Info.plist").read_bytes(), 3: seal.read_bytes()})
     plugin_info = signed_plugin(binary, contents)
     publish_marker = bundle.parent / "NativeAdrenoMetal.publish"
     publish_marker.write_bytes(b"1\n")
@@ -574,6 +603,8 @@ def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust
     record = dict(
         build_meta,
         architecture="route3-native-metal-a750",
+        sdk=sdk.name,
+        host_multiarch=linux_multiarch(),
         zero_vulkan=True,
         zero_m2v=True,
         pac_counts=pac_counts,
@@ -600,6 +631,7 @@ def main(argv=None) -> None:
                     help="Path to shared NativeMetal source tree (default: UNIXNU_NATIVE_METAL or ../NativeMetal)")
     ap.add_argument("--verify-patches", action="store_true",
                     help="Check the ordered stack on a temporary copy and inspect Mesa if present, without building")
+    ap.add_argument("--sdk", type=Path, help="Explicit macOS SDK with IOGPU (default: MacOSX27.2.sdk)")
     ap.add_argument("--seed-cache", type=Path, default=None,
                     help="Optional precompiled A750 Format-v3 air-cache directory to embed in Resources/air-cache")
     ap.add_argument("--no-cross-lto", action="store_true",
@@ -634,7 +666,8 @@ def main(argv=None) -> None:
     cross_lto = not args.no_cross_lto
     print(f"Using shared NativeMetal source: {DRV} (cross_lto={cross_lto})", flush=True)
     with staged_native_metal(DRV) as driver:
-        env = tool_environment()
+        env = r3_environment(args.sdk)
+        print(f"Host libraries: {env['PAD_METAL_LIBDIR']}, SDK: {env['PAD_METAL_SDK']}", flush=True)
         prepare_mesa(env)
         STAGE.mkdir(parents=True, exist_ok=True)
         rust_lib, rust_rec = build_rust_authenticated(env, cross_lto=cross_lto,

@@ -9,10 +9,14 @@ import json
 import os
 import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from toolchain.macho_signature import DEFAULT_SIGN_PAGE_BYTES, resign_macho_adhoc  # noqa: E402
 WORK = ROOT / ".cache/pad-metal-linux"
 DEFAULT_OUT = ROOT / "out/power-caihong/baa-compat"
 
@@ -220,6 +224,8 @@ def main(argv=None) -> None:
                 env=env,
                 check=True,
             )
+            resign_macho_adhoc(dylib, spec["ident"], main_binary=False,
+                               code_page_bytes=DEFAULT_SIGN_PAGE_BYTES)
             meta = verify_dylib_and_cdhash(dylib, spec["ident"])
             if spec.get("require_interpose") and not meta["has_interpose"]:
                 raise ValueError(f"Missing required __interpose section in {spec['name']}")
